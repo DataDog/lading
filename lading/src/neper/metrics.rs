@@ -6,10 +6,78 @@
 //! computes deltas, and submits aggregated values to the `metrics` crate
 //! via `counter!()`.
 
+use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use metrics::counter;
+
+/// Name of the counter that [`ConnError`] breakdowns are submitted under. Each
+/// kind is a separate series with a `kind` label.
+const CONNECTION_ERRORS: &str = "connection_errors";
+
+/// Why a connection failed, as reported in the `connection_errors` counter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConnError {
+    /// The peer refused the connection (`ECONNREFUSED`).
+    Refused,
+    /// The peer reset or aborted the connection outside an expected close.
+    Reset,
+    /// The kernel gave up on the connection (`ETIMEDOUT`).
+    Timeout,
+    /// No local address or port was available (`EADDRNOTAVAIL`,
+    /// `EADDRINUSE`), most often ephemeral port exhaustion.
+    AddrUnavailable,
+    /// Anything else, including a peer that closed mid-exchange.
+    Other,
+}
+
+impl ConnError {
+    /// Number of kinds, the length of [`ThreadMetrics::connection_errors`].
+    pub(crate) const COUNT: usize = 5;
+    /// Every kind, in [`ConnError::index`] order.
+    const ALL: [Self; Self::COUNT] = [
+        Self::Refused,
+        Self::Reset,
+        Self::Timeout,
+        Self::AddrUnavailable,
+        Self::Other,
+    ];
+
+    /// Classify an I/O error.
+    pub(crate) fn classify(err: &io::Error) -> Self {
+        match err.kind() {
+            io::ErrorKind::ConnectionRefused => Self::Refused,
+            io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe => Self::Reset,
+            io::ErrorKind::TimedOut => Self::Timeout,
+            io::ErrorKind::AddrNotAvailable | io::ErrorKind::AddrInUse => Self::AddrUnavailable,
+            _ => Self::Other,
+        }
+    }
+
+    /// The value of the `kind` label.
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Refused => "refused",
+            Self::Reset => "reset",
+            Self::Timeout => "timeout",
+            Self::AddrUnavailable => "addr_unavailable",
+            Self::Other => "other",
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Refused => 0,
+            Self::Reset => 1,
+            Self::Timeout => 2,
+            Self::AddrUnavailable => 3,
+            Self::Other => 4,
+        }
+    }
+}
 
 /// A per-thread atomic counter.
 #[repr(C, align(8))]
@@ -46,20 +114,27 @@ macro_rules! define_thread_metrics {
         #[repr(C, align(128))]
         pub(crate) struct ThreadMetrics {
             $(pub(crate) $name: ThreadCounter,)*
+            /// Failed connections by [`ConnError`], indexed by
+            /// [`ConnError::index`]. Use [`ThreadMetrics::record_error`].
+            connection_errors: [ThreadCounter; ConnError::COUNT],
         }
 
         impl ThreadMetrics {
             pub(crate) const fn new() -> Self {
                 Self {
                     $($name: ThreadCounter::new(),)*
+                    connection_errors: [const { ThreadCounter::new() }; ConnError::COUNT],
                 }
             }
         }
 
         const FIELD_NAMES: &[&str] = &[$(stringify!($name),)*];
 
+        /// Read every plain field, then every `connection_errors` kind.
         fn read_all(tm: &ThreadMetrics) -> Vec<u64> {
-            vec![$(tm.$name.get(),)*]
+            let mut values = vec![$(tm.$name.get(),)*];
+            values.extend(tm.connection_errors.iter().map(ThreadCounter::get));
+            values
         }
     };
 }
@@ -76,17 +151,48 @@ define_thread_metrics! {
     requests_received,
     responses_sent,
     bytes_received,
+    connections_opened,
+    connections_closed_reset,
 }
+
+impl ThreadMetrics {
+    /// Count one failed connection: `connections_failed` plus its kind in
+    /// `connection_errors`.
+    pub(crate) fn record_error(&self, kind: ConnError) {
+        self.connections_failed.add(1);
+        self.connection_errors[kind.index()].add(1);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn errors(&self, kind: ConnError) -> u64 {
+        self.connection_errors[kind.index()].get()
+    }
+}
+
+/// Number of values [`read_all`] returns.
+const NUM_VALUES: usize = FIELD_NAMES.len() + ConnError::COUNT;
 
 /// Tracks previous snapshot values and computes deltas.
 struct MetricsSnapshot {
     prev: Vec<Vec<u64>>,
+    /// `labels` plus a `kind` label, one set per [`ConnError`]. Built once so
+    /// snapshots do not allocate them.
+    error_labels: Vec<Vec<(String, String)>>,
 }
 
 impl MetricsSnapshot {
-    fn new(num_threads: usize) -> Self {
+    fn new(num_threads: usize, labels: &[(String, String)]) -> Self {
+        let error_labels = ConnError::ALL
+            .iter()
+            .map(|kind| {
+                let mut l = labels.to_vec();
+                l.push(("kind".to_string(), kind.label().to_string()));
+                l
+            })
+            .collect();
         Self {
-            prev: vec![vec![0u64; FIELD_NAMES.len()]; num_threads],
+            prev: vec![vec![0u64; NUM_VALUES]; num_threads],
+            error_labels,
         }
     }
 
@@ -95,19 +201,24 @@ impl MetricsSnapshot {
         thread_metrics: &[ThreadMetrics],
         labels: &[(String, String)],
     ) {
-        let num_fields = FIELD_NAMES.len();
-        let mut totals = vec![0u64; num_fields];
+        let mut totals = [0u64; NUM_VALUES];
         for (i, tm) in thread_metrics.iter().enumerate() {
             let curr = read_all(tm);
-            for f in 0..num_fields {
+            for f in 0..NUM_VALUES {
                 let delta = curr[f].wrapping_sub(self.prev[i][f]);
                 totals[f] += delta;
             }
             self.prev[i] = curr;
         }
-        for f in 0..num_fields {
-            if totals[f] > 0 {
-                counter!(FIELD_NAMES[f], labels).increment(totals[f]);
+        let (fields, errors) = totals.split_at(FIELD_NAMES.len());
+        for (name, total) in FIELD_NAMES.iter().zip(fields) {
+            if *total > 0 {
+                counter!(*name, labels).increment(*total);
+            }
+        }
+        for (error_labels, total) in self.error_labels.iter().zip(errors) {
+            if *total > 0 {
+                counter!(CONNECTION_ERRORS, error_labels).increment(*total);
             }
         }
     }
@@ -122,7 +233,7 @@ pub(crate) fn run_metrics_thread(
     labels: &[(String, String)],
     shutdown: &AtomicBool,
 ) {
-    let mut snapshot = MetricsSnapshot::new(thread_metrics.len());
+    let mut snapshot = MetricsSnapshot::new(thread_metrics.len(), labels);
 
     let interval = Duration::from_secs(5);
     let mut total_snapshot_ns: u64 = 0;

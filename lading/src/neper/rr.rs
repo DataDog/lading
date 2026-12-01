@@ -1,13 +1,14 @@
 //! Shared client/server machinery for neper-style request/response workloads.
 //!
 //! Provides [`run_client`] and [`run_server`] entry points used by `tcp_rr`
-//! (and forthcoming `tcp_crr`). The shared code owns the mio event loops, flow
-//! lifecycle, control-port synchronization, and per-thread metrics plumbing;
-//! per-variant modules build the [`ClientParams`] / [`ServerParams`] and
-//! call in.
+//! and `tcp_crr`. The shared code owns the mio event loops, flow lifecycle,
+//! control-port synchronization, and per-thread metrics plumbing; per-variant
+//! modules build the [`ClientParams`] / [`ServerParams`] and call in. The
+//! `tcp_crr` event loops live in [`crate::neper::crr`].
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{self, SocketAddr};
+use std::num::NonZeroU32;
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -20,6 +21,7 @@ use tokio::sync::mpsc;
 use tracing::{error, info, trace, warn};
 
 use crate::neper::bpf;
+use crate::neper::crr::{self, CHURN_LEN, ChurnShape};
 use crate::neper::flow::{self, Action, Flow, FlowMap};
 use crate::neper::metrics::{self, ThreadMetrics};
 use crate::neper::thread;
@@ -94,6 +96,21 @@ pub(crate) struct ClientParams {
     pub(crate) response_size: usize,
     /// Whether to set `TCP_NODELAY`.
     pub(crate) no_delay: bool,
+    /// Which workload to run. Must match the server's.
+    pub(crate) mode: ClientMode,
+}
+
+/// The workload a client runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClientMode {
+    /// `tcp_rr`: hold each flow's connection for the whole run.
+    Rr,
+    /// `tcp_crr`: reconnect each flow per the server's [`ChurnShape`].
+    Crr {
+        /// Cap on new connections per second across all threads, or `None`
+        /// to reconnect as fast as connections finish.
+        connections_per_second: Option<NonZeroU32>,
+    },
 }
 
 /// Parameters for [`run_server`].
@@ -115,6 +132,9 @@ pub(crate) struct ServerParams {
     pub(crate) no_delay: bool,
     /// Listener backlog.
     pub(crate) backlog: i32,
+    /// `None` for `tcp_rr`. For `tcp_crr`, how each connection ends; sent to
+    /// the client over the control connection during startup.
+    pub(crate) churn: Option<ChurnShape>,
 }
 
 enum ClientState {
@@ -127,15 +147,56 @@ enum ServerState {
     SendResponse,
 }
 
-const LISTENER_TOKEN: Token = Token(0);
+pub(crate) const LISTENER_TOKEN: Token = Token(0);
 
 /// Control-channel handshake: server writes `flows` to the accepted control
-/// connection as a 2-byte big-endian `u16` and closes; client reads the same
-/// 2 bytes after connecting. Internal protocol - no magic / version byte.
-const HANDSHAKE_LEN: usize = 2;
+/// connection as a 2-byte big-endian `u16`, followed for `tcp_crr` by the
+/// encoded [`ChurnShape`], and closes; client reads to EOF after connecting.
+/// Internal protocol - no magic / version byte. The length tells the two
+/// workloads apart, so a generator pointed at the other kind of blackhole
+/// fails instead of running the wrong workload.
+const FLOWS_LEN: usize = 2;
+/// Length of a `tcp_crr` handshake.
+const CRR_HANDSHAKE_LEN: usize = FLOWS_LEN + CHURN_LEN;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the generator waits for the blackhole's control port to appear.
 const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// What the server tells the client during the control handshake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Handshake {
+    /// Total flows the client opens.
+    pub(crate) flows: u16,
+    /// `None` for `tcp_rr`, the connection lifecycle for `tcp_crr`.
+    pub(crate) churn: Option<ChurnShape>,
+}
+
+impl Handshake {
+    /// Encode for the control connection.
+    pub(crate) fn encode(self) -> Vec<u8> {
+        let mut bytes = self.flows.to_be_bytes().to_vec();
+        if let Some(churn) = self.churn {
+            bytes.extend_from_slice(&churn.encode());
+        }
+        bytes
+    }
+
+    /// Decode everything the server wrote before closing. Returns `None` for
+    /// a length neither workload sends or an invalid [`ChurnShape`].
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
+        match *bytes {
+            [f0, f1] => Some(Self {
+                flows: u16::from_be_bytes([f0, f1]),
+                churn: None,
+            }),
+            [f0, f1, c0, c1, c2, c3, c4, c5] => Some(Self {
+                flows: u16::from_be_bytes([f0, f1]),
+                churn: Some(ChurnShape::decode([c0, c1, c2, c3, c4, c5])?),
+            }),
+            _ => None,
+        }
+    }
+}
 
 /// Handle to a worker or metrics OS thread. Threads report fatal errors by
 /// returning them; [`join_workers`] surfaces the first one.
@@ -220,7 +281,9 @@ pub(crate) async fn run_client(
         });
     }
 
-    let flows = wait_for_blackhole(params.control_addr, &shutdown_flag)?;
+    let handshake = wait_for_blackhole(params.control_addr, &shutdown_flag)?;
+    let flows = handshake.flows;
+    let workload = ClientWorkload::resolve(&params, handshake)?;
 
     if params.threads > flows {
         return Err(Error::Config(format!(
@@ -260,16 +323,32 @@ pub(crate) async fn run_client(
         let flag = Arc::clone(&shutdown_flag);
         let tm = Arc::clone(&thread_metrics);
         let fail = fail_tx.clone();
+        let workload = workload.clone();
         let spawned = thread::spawn_named(&format!("{thread_prefix}-client-{i}"), move || {
-            let result = client_thread_main(
-                data_addr,
-                thread_flows,
-                request_size,
-                response_size,
-                no_delay,
-                &flag,
-                &tm[i as usize],
-            );
+            let result = match workload {
+                ClientWorkload::Rr => client_thread_main(
+                    data_addr,
+                    thread_flows,
+                    request_size,
+                    response_size,
+                    no_delay,
+                    &flag,
+                    &tm[i as usize],
+                ),
+                ClientWorkload::Crr { shape, rates } => crr::client_thread_main(
+                    &crr::ClientArgs {
+                        addr: data_addr,
+                        flows: thread_flows,
+                        request_size,
+                        response_size,
+                        no_delay,
+                        shape,
+                        connections_per_second: rates.map(|r| r[i as usize]),
+                    },
+                    &flag,
+                    &tm[i as usize],
+                ),
+            };
             if let Err(ref e) = result {
                 error!("client thread {i} failed: {e}");
                 // Best effort: a closed receiver means the async side is
@@ -301,17 +380,68 @@ pub(crate) async fn run_client(
     Ok(())
 }
 
+/// What a client thread runs, settled once the handshake is in.
+#[derive(Clone)]
+enum ClientWorkload {
+    Rr,
+    Crr {
+        shape: ChurnShape,
+        /// Per-thread connection rates, indexed by thread.
+        rates: Option<Vec<NonZeroU32>>,
+    },
+}
+
+impl ClientWorkload {
+    /// Combine the client's configured mode with what the server sent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Config`] if the client and server run different
+    /// workloads, or if `connections_per_second` is below the thread count.
+    fn resolve(params: &ClientParams, handshake: Handshake) -> Result<Self, Error> {
+        match (params.mode, handshake.churn) {
+            (ClientMode::Rr, None) => Ok(Self::Rr),
+            (
+                ClientMode::Crr {
+                    connections_per_second,
+                },
+                Some(shape),
+            ) => Ok(Self::Crr {
+                shape,
+                rates: connections_per_second
+                    .map(|total| crr::distribute_rate(total, params.threads))
+                    .transpose()?,
+            }),
+            (mode, churn) => Err(Error::Config(format!(
+                "generator runs {} but the blackhole at {} runs {}",
+                if mode == ClientMode::Rr {
+                    "tcp_rr"
+                } else {
+                    "tcp_crr"
+                },
+                params.control_addr,
+                if churn.is_none() { "tcp_rr" } else { "tcp_crr" },
+            ))),
+        }
+    }
+}
+
 /// Wait for the blackhole to be ready by connecting to its control port, then
-/// read the flow count over that connection.
+/// read the [`Handshake`] over that connection.
 ///
 /// Retries the whole handshake, not the connect alone, until the blackhole
 /// appears. Gives up after five minutes or as soon as shutdown fires.
 ///
 /// # Errors
 ///
-/// Returns [`Error::ShutdownDuringStartup`] if shutdown fires first, or
-/// [`Error::Io`] if the handshake does not complete before the deadline.
-fn wait_for_blackhole(control_addr: SocketAddr, shutdown_flag: &AtomicBool) -> Result<u16, Error> {
+/// Returns [`Error::ShutdownDuringStartup`] if shutdown fires first,
+/// [`Error::Config`] if the blackhole sends a handshake this version cannot
+/// read, or [`Error::Io`] if the handshake does not complete before the
+/// deadline.
+fn wait_for_blackhole(
+    control_addr: SocketAddr,
+    shutdown_flag: &AtomicBool,
+) -> Result<Handshake, Error> {
     info!("waiting for blackhole control port at {control_addr}");
     let deadline = Instant::now() + CONTROL_CONNECT_TIMEOUT;
     loop {
@@ -321,9 +451,15 @@ fn wait_for_blackhole(control_addr: SocketAddr, shutdown_flag: &AtomicBool) -> R
             )));
         }
         match try_control_handshake(control_addr) {
-            Ok(flows) => {
-                info!("blackhole ready, {flows} flows to open");
-                return Ok(flows);
+            Ok(bytes) => {
+                let Some(handshake) = Handshake::decode(&bytes) else {
+                    return Err(Error::Config(format!(
+                        "unrecognized {}-byte control handshake from blackhole at {control_addr}",
+                        bytes.len()
+                    )));
+                };
+                info!("blackhole ready, {} flows to open", handshake.flows);
+                return Ok(handshake);
             }
             Err(e) => {
                 if Instant::now() >= deadline {
@@ -343,7 +479,7 @@ fn wait_for_blackhole(control_addr: SocketAddr, shutdown_flag: &AtomicBool) -> R
 }
 
 /// Make one attempt at the control handshake: connect to the blackhole, then
-/// read the flow count it writes.
+/// read what it writes up to its close.
 ///
 /// Connect, timeout and read failures are all transient during startup, so
 /// they share one return type and the caller retries every one of them until
@@ -355,13 +491,22 @@ fn wait_for_blackhole(control_addr: SocketAddr, shutdown_flag: &AtomicBool) -> R
 /// # Errors
 ///
 /// Returns the underlying `io::Error` from `connect`, `set_read_timeout` or
-/// `read_exact`.
-fn try_control_handshake(control_addr: SocketAddr) -> io::Result<u16> {
-    let mut conn = net::TcpStream::connect(control_addr)?;
+/// `read`, or `UnexpectedEof` if the blackhole closed without writing.
+fn try_control_handshake(control_addr: SocketAddr) -> io::Result<Vec<u8>> {
+    let conn = net::TcpStream::connect(control_addr)?;
     conn.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    let mut buf = [0u8; HANDSHAKE_LEN];
-    conn.read_exact(&mut buf)?;
-    Ok(u16::from_be_bytes(buf))
+    let mut bytes = Vec::with_capacity(CRR_HANDSHAKE_LEN);
+    // One byte past the longest handshake, so an oversized one fails to
+    // decode instead of being truncated into a valid one.
+    conn.take(CRR_HANDSHAKE_LEN as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.is_empty() {
+        return Err(io::Error::new(
+            ErrorKind::UnexpectedEof,
+            "blackhole closed the control connection without a handshake",
+        ));
+    }
+    Ok(bytes)
 }
 
 fn client_thread_main(
@@ -563,13 +708,12 @@ pub(crate) async fn run_server(
         flag.store(true, Relaxed);
     });
 
-    if let Err(e) = wait_for_generator(
-        &control_listener,
-        control_addr,
-        params.flows,
-        &shutdown_flag,
-    )
-    .await
+    let handshake = Handshake {
+        flows: params.flows,
+        churn: params.churn,
+    };
+    if let Err(e) =
+        wait_for_generator(&control_listener, control_addr, handshake, &shutdown_flag).await
     {
         return Err(shutdown_and_join(e, &shutdown_flag, handles));
     }
@@ -629,6 +773,7 @@ async fn prepare_data_listeners(
         let response_size = params.response_size;
         let no_delay = params.no_delay;
         let backlog = params.backlog;
+        let churn = params.churn;
         let flag = Arc::clone(shutdown_flag);
         let tm = Arc::clone(thread_metrics);
         let prebuilt = if i == 0 {
@@ -649,6 +794,7 @@ async fn prepare_data_listeners(
                 request_size,
                 response_size,
                 no_delay,
+                churn,
                 &flag,
                 &tm[i as usize],
                 tx,
@@ -687,7 +833,7 @@ async fn prepare_data_listeners(
 }
 
 /// Wait for the generator to connect to the control port, then hand it the
-/// flow count over that connection.
+/// [`Handshake`] over that connection.
 ///
 /// # Errors
 ///
@@ -698,10 +844,10 @@ async fn prepare_data_listeners(
 async fn wait_for_generator(
     control_listener: &net::TcpListener,
     control_addr: SocketAddr,
-    flows: u16,
+    handshake: Handshake,
     shutdown_flag: &AtomicBool,
 ) -> Result<(), Error> {
-    let flows_bytes = flows.to_be_bytes();
+    let handshake_bytes = handshake.encode();
     loop {
         if shutdown_flag.load(Relaxed) {
             return Err(Error::ShutdownDuringStartup(
@@ -714,8 +860,8 @@ async fn wait_for_generator(
                 // the listener's O_NONBLOCK; a small write_timeout guards
                 // against a generator that connects but never reads.
                 conn.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
-                conn.write_all(&flows_bytes)?;
-                info!("generator connected from {peer}, sent flows={flows}, data threads running");
+                conn.write_all(&handshake_bytes)?;
+                info!("generator connected from {peer}, sent {handshake:?}, data threads running");
                 return Ok(());
             }
             Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
@@ -741,7 +887,7 @@ fn socket_err(operation: &'static str, addr: SocketAddr) -> impl Fn(io::Error) -
 }
 
 /// Build a `map_err` closure that names the failed event loop operation.
-fn poll_err(operation: &'static str, addr: SocketAddr) -> impl Fn(io::Error) -> Error {
+pub(crate) fn poll_err(operation: &'static str, addr: SocketAddr) -> impl Fn(io::Error) -> Error {
     move |source| Error::Poll {
         operation,
         addr,
@@ -827,6 +973,7 @@ fn server_thread_main(
     request_size: usize,
     response_size: usize,
     no_delay: bool,
+    churn: Option<ChurnShape>,
     shutdown_flag: &AtomicBool,
     metrics: &ThreadMetrics,
     ready_tx: mpsc::UnboundedSender<()>,
@@ -855,6 +1002,24 @@ fn server_thread_main(
     // fails the receiver has gone away (blackhole is shutting down).
     let _ = ready_tx.send(());
     drop(ready_tx);
+
+    if let Some(shape) = churn {
+        let args = crr::ServerArgs {
+            binding_addr,
+            request_size,
+            response_size,
+            no_delay,
+            shape,
+        };
+        return crr::server_loop(
+            &mut listener,
+            &mut poll,
+            &mut events,
+            &args,
+            shutdown_flag,
+            metrics,
+        );
+    }
 
     let mut request_buf = vec![0u8; request_size];
     let response_buf = vec![0u8; response_size];
@@ -975,6 +1140,52 @@ fn handle_server_event(
                     Action::Remove
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::blackhole::tcp_crr::Closer;
+
+    fn arb_handshake() -> impl Strategy<Value = Handshake> {
+        let churn = (
+            1u32..,
+            prop_oneof![Just(Closer::Client), Just(Closer::Server)],
+            any::<bool>(),
+        )
+            .prop_map(|(r, closer, reset_on_close)| ChurnShape {
+                requests_per_connection: NonZeroU32::new(r).unwrap(),
+                closer,
+                reset_on_close,
+            });
+        (any::<u16>(), proptest::option::of(churn))
+            .prop_map(|(flows, churn)| Handshake { flows, churn })
+    }
+
+    proptest! {
+        /// For all handshakes h: decode(encode(h)) == Some(h)
+        ///
+        /// The client reads back exactly the flow count and lifecycle the
+        /// server sent, for both workloads.
+        #[test]
+        fn handshake_round_trips(handshake in arb_handshake()) {
+            prop_assert_eq!(Handshake::decode(&handshake.encode()), Some(handshake));
+        }
+
+        /// For all byte strings b with len(b) not in {2, 8}: decode(b) == None
+        ///
+        /// A handshake of any other length, including a truncated or
+        /// oversized one, is rejected rather than misread.
+        #[test]
+        fn handshake_rejects_other_lengths(bytes in proptest::collection::vec(any::<u8>(), 0..32)) {
+            prop_assume!(bytes.len() != FLOWS_LEN && bytes.len() != CRR_HANDSHAKE_LEN);
+            prop_assert_eq!(Handshake::decode(&bytes), None);
         }
     }
 }

@@ -133,6 +133,7 @@ impl TcpRr {
             response_size: self.config.response_size.get(),
             no_delay: self.config.no_delay,
             backlog: self.config.backlog,
+            churn: None,
         };
         rr::run_server(params, self.metric_labels, self.shutdown, "tcp_rr").await?;
         Ok(())
