@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 ### Added
+- The `tcp_rr` and `tcp_crr` blackholes also emit `total_bytes_received`, the
+  unlabeled aggregate other blackholes already emit.
 - `tcp_crr` generator and blackhole, after neper's `tcp_crr`: each flow
   connects, runs `requests_per_connection` request/response exchanges, closes
   and reconnects, to load connection setup and teardown rather than the data

@@ -214,6 +214,12 @@ impl MetricsSnapshot {
         for (name, total) in FIELD_NAMES.iter().zip(fields) {
             if *total > 0 {
                 counter!(*name, labels).increment(*total);
+                // Like the other blackholes, also feed the unlabeled
+                // aggregate that SMP's egress throughput goal reads. Only the
+                // server side counts `bytes_received`.
+                if *name == "bytes_received" {
+                    counter!("total_bytes_received").increment(*total);
+                }
             }
         }
         for (error_labels, total) in self.error_labels.iter().zip(errors) {
@@ -256,5 +262,71 @@ pub(crate) fn run_metrics_thread(
             snapshots = snapshot_count,
             "metrics snapshot average: {avg_ns}ns over {snapshot_count} snapshots"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+    fn counter_value(
+        snapshot: &[(
+            metrics_util::CompositeKey,
+            Option<metrics::Unit>,
+            Option<metrics::SharedString>,
+            DebugValue,
+        )],
+        name: &str,
+    ) -> Option<u64> {
+        snapshot
+            .iter()
+            .filter(|(k, ..)| k.key().name() == name)
+            .map(|(.., v)| match v {
+                DebugValue::Counter(c) => *c,
+                _ => panic!("{name} is not a counter"),
+            })
+            .reduce(|a, b| a + b)
+    }
+
+    #[test]
+    fn total_bytes_received_tracks_bytes_received_only() {
+        let dr = DebuggingRecorder::new();
+        let snapshotter = dr.snapshotter();
+        let labels = vec![("component".to_string(), "blackhole".to_string())];
+        let threads = [ThreadMetrics::new(), ThreadMetrics::new()];
+        threads[0].bytes_received.add(100);
+        threads[1].bytes_received.add(28);
+        threads[0].bytes_read.add(7);
+
+        metrics::with_local_recorder(&dr, || {
+            let mut snap = MetricsSnapshot::new(threads.len(), &labels);
+            snap.snapshot_and_submit(&threads, &labels);
+            threads[1].bytes_received.add(2);
+            snap.snapshot_and_submit(&threads, &labels);
+        });
+
+        let snapshot = snapshotter.snapshot().into_vec();
+        assert_eq!(counter_value(&snapshot, "bytes_received"), Some(130));
+        assert_eq!(counter_value(&snapshot, "total_bytes_received"), Some(130));
+        // The client side's response bytes don't feed the aggregate.
+        assert_eq!(counter_value(&snapshot, "bytes_read"), Some(7));
+    }
+
+    #[test]
+    fn no_total_bytes_received_without_server_bytes() {
+        let dr = DebuggingRecorder::new();
+        let snapshotter = dr.snapshotter();
+        let labels = Vec::new();
+        let threads = [ThreadMetrics::new()];
+        threads[0].bytes_written.add(64);
+        threads[0].bytes_read.add(64);
+
+        metrics::with_local_recorder(&dr, || {
+            MetricsSnapshot::new(threads.len(), &labels).snapshot_and_submit(&threads, &labels);
+        });
+
+        let snapshot = snapshotter.snapshot().into_vec();
+        assert_eq!(counter_value(&snapshot, "total_bytes_received"), None);
     }
 }

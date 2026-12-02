@@ -14,6 +14,7 @@
 //! `requests_received`: Completed request reads
 //! `responses_sent`: Completed response writes
 //! `bytes_received`: Request bytes read
+//! `total_bytes_received`: Request bytes read, aggregated across all blackhole types
 //! `bytes_written`: Response bytes sent
 
 use std::net::{IpAddr, SocketAddr};
