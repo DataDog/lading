@@ -30,6 +30,55 @@ Key files to understand:
 - [`pkg/trace/api/version.go`][version_go] - Protocol version definitions
 - [`pkg/proto/datadog/trace/span.proto`][span_proto] - Span structure definition
 
+## Tracer intake formats
+
+Tracing libraries send traces to the agent in several formats. Each variant
+below is a key of the `variant` map and sets the endpoint and `Content-Type`
+that the `trace_agent` generator uses.
+
+| Variant     | Endpoint        | Content-Type          | Payload                                      |
+|-------------|-----------------|-----------------------|----------------------------------------------|
+| `v0.1`      | `/v0.1/spans`   | `application/json`    | `[]Span`: the spans of every trace, flat     |
+| `v0.4`      | `/v0.4/traces`  | `application/msgpack` | `[][]Span`                                   |
+| `v0.4_json` | `/v0.4/traces`  | `application/json`    | `[][]Span`, as v0.2 to v0.4 accept as JSON   |
+| `v0.5`      | `/v0.5/traces`  | `application/msgpack` | `[dictionary, [][]Span]`, spans as arrays    |
+| `v0.7`      | `/v0.7/traces`  | `application/msgpack` | one `TracerPayload` with trace chunks        |
+| `v1.0`      | `/v1.0/traces`  | `application/msgpack` | `idx`/ETP tracer payload, see [v1.0](v1/README.md) |
+
+`v0.1`, `v0.4_json` and `v0.5` take the `v0.4` settings as they are, and
+generate the same spans as `v0.4` does from the same seed. `v0.7` nests the
+`v0.4` settings under `traces`. A trace is never split across payloads. A
+budget too small for one complete trace produces no block.
+
+`v0.4` settings include three optional cardinalities:
+`tag_key_cardinality`, `tag_value_cardinality` and `metric_key_cardinality`.
+When set, `meta` keys, `meta` values and `metrics` keys come from a fixed set
+of that many strings, so they repeat across spans as they do for real tracers.
+This matters most for `v0.5`, whose dictionary holds each distinct string once.
+When unset, every key and value is a fresh draw, as before.
+
+`v0.5` spans are 12-element arrays: service, name, resource, trace ID, span
+ID, parent ID, start, duration, error, `meta` as a map of dictionary
+references, `metrics` as a map of dictionary reference to float, and type.
+v0.5 has no place for `meta_struct`, span links or span events.
+
+`v0.7` adds what only v0.7 carries:
+
+- `tracers`: distinct tracer identities (`container_id`, `language_name`,
+  `language_version`, `tracer_version`, `runtime_id`, `env`, `hostname`,
+  `app_version`, and `tags_per_payload` payload `tags`). Each payload comes
+  from one tracer.
+- Per chunk: `priority`, from the root span's `_sampling_priority_v1` as for
+  `agent_payload`, a random `origin`, `tags_per_chunk` tags, and
+  `dropped_trace` with probability `dropped_trace_rate`.
+- Per span: `meta_struct_per_span` `meta_struct` entries whose values are
+  MessagePack-encoded strings, `span_links_per_span` span links, and
+  `span_events_per_span` span events with typed attributes (string, bool,
+  int, double and array). `attributes_per_link_and_event` sets the number of
+  attributes of each link and event.
+
+See the [v0.7 example](../../../examples/trace-agent-v07.yaml).
+
 ## Agent-to-intake protobuf payloads
 
 The `agent_payload` variant generates protobuf `AgentPayload` messages for
@@ -83,7 +132,7 @@ The protocol is documented in [`pkg/trace/api/version.go`][version_go_v04]:
 v04 Version = "v0.4"
 ```
 
-- Uses msgpack encoding (we ignore JSON encoding which is also supported)
+- Uses msgpack encoding. The `v0.4_json` variant generates the JSON encoding.
 - Expects "array of arrays of Span" structure
 - Returns JSON service sampling rates
 
@@ -141,8 +190,8 @@ func decodeRequest(req *http.Request, dest *pb.Traces) error {
 }
 ```
 
-Of note trace-agent team states that MessagePack is heavily preferred over JSON,
-we skip the JSON implementation then.
+Of note trace-agent team states that MessagePack is heavily preferred over
+JSON. Tracers still send JSON, so `v0.1` and `v0.4_json` generate it.
 
 - `application/msgpack` Content-Type
 - Calls `dest.UnmarshalMsg()` for msgpack decoding
