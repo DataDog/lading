@@ -72,6 +72,7 @@ define_thread_metrics! {
     connections_initiated,
     connections_failed,
     connections_accepted,
+    connections_dropped,
     connections_closed,
     requests_received,
     responses_sent,

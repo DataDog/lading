@@ -537,10 +537,8 @@ fn client_thread_main(
     let request_buf = vec![0u8; request_size];
     let mut response_buf = vec![0u8; response_size];
     let mut flows: FlowMap<ClientState> = FlowMap::new(num_flows as usize);
-    let mut next_token: usize = 0;
 
     for _ in 0..num_flows {
-        let token = Token(next_token);
         match generator_connect_blocking(addr) {
             Ok(std_stream) => {
                 let _ = std_stream.set_nodelay(no_delay);
@@ -548,16 +546,17 @@ fn client_thread_main(
                     .set_nonblocking(true)
                     .map_err(socket_err("set O_NONBLOCK on flow socket", addr))?;
                 let mut stream = TcpStream::from_std(std_stream);
-                next_token += 1;
+                let entry = flows.vacant_entry()?;
+                let token = entry.token();
                 poll.registry()
                     .register(&mut stream, token, Interest::WRITABLE)
                     .map_err(poll_err("register a flow with the poll registry", addr))?;
-                flows.insert(Flow {
+                entry.insert(Flow {
                     stream,
                     token,
                     state: ClientState::SendRequest,
                     xfer: request_size,
-                })?;
+                });
                 metrics.connections_initiated.add(1);
             }
             Err(e) => {
@@ -574,7 +573,7 @@ fn client_thread_main(
         }
         for event in &events {
             let token = event.token();
-            let Some(fl) = flows.get_mut(token)? else {
+            let Some(fl) = flows.get_mut(token) else {
                 continue;
             };
             let action = handle_client_event(fl, mode, &request_buf, &mut response_buf, metrics);
@@ -610,7 +609,7 @@ fn apply_client_action(
     match action {
         ClientAction::Continue => {}
         ClientAction::Reregister(interest) => {
-            if let Some(flow) = flows.get_mut(token)? {
+            if let Some(flow) = flows.get_mut(token) {
                 registry
                     .reregister(&mut flow.stream, flow.token, interest)
                     .map_err(poll_err("reregister a flow with the poll registry", addr))?;
@@ -619,7 +618,7 @@ fn apply_client_action(
         ClientAction::Reconnect => {
             // Take the flow out of the map so the old socket is fully closed
             // before the new connection is opened.
-            let Some(mut flow) = flows.remove(token)? else {
+            let Some(mut flow) = flows.remove(token) else {
                 return Ok(());
             };
             registry
@@ -645,18 +644,17 @@ fn apply_client_action(
                             warn!("failed to set TCP_NODELAY on reconnect: {e}");
                         }
                     }
+                    let entry = flows.vacant_entry()?;
+                    let token = entry.token();
                     registry
                         .register(&mut new_stream, token, Interest::WRITABLE)
                         .map_err(poll_err("register a flow with the poll registry", addr))?;
-                    if let Err(err) = flows.insert(Flow {
+                    entry.insert(Flow {
                         stream: new_stream,
                         token,
                         state: ClientState::Connecting,
                         xfer: 0,
-                    }) {
-                        warn!("failed to reinsert reconnected flow: {err}");
-                        metrics.connections_failed.add(1);
-                    }
+                    });
                 }
                 Err(e) => {
                     trace!("reconnect to {addr} failed: {e}");
@@ -666,7 +664,7 @@ fn apply_client_action(
         }
         ClientAction::Remove => {
             metrics.connections_closed.add(1);
-            if let Some(mut flow) = flows.remove(token)? {
+            if let Some(mut flow) = flows.remove(token) {
                 registry
                     .deregister(&mut flow.stream)
                     .map_err(poll_err("deregister a flow from the poll registry", addr))?;
@@ -1152,7 +1150,6 @@ fn server_thread_main(
     let mut request_buf = vec![0u8; request_size];
     let response_buf = vec![0u8; response_size];
     let mut flows: FlowMap<ServerState> = FlowMap::new(num_flows as usize);
-    let mut next_token: usize = 1;
 
     loop {
         let _ = poll.poll(&mut events, Some(Duration::from_millis(100)));
@@ -1165,31 +1162,33 @@ fn server_thread_main(
             if event.token() == LISTENER_TOKEN {
                 loop {
                     match listener.accept() {
-                        Ok((stream, _addr)) => {
+                        Ok((mut stream, _addr)) => {
                             set_nodelay_mio(&stream, no_delay);
-                            let token = Token(next_token);
-                            next_token += 1;
-                            // Insert first: `insert` takes the flow by value and
-                            // drops it (closing the fd) on failure, so there is
-                            // nothing registered to clean up on the error path.
-                            let flow = match flows.insert(Flow {
-                                stream,
-                                token,
-                                state: ServerState::RecvRequest,
-                                xfer: request_size,
-                            }) {
-                                Ok(flow) => flow,
+                            let entry = match flows.vacant_entry() {
+                                Ok(entry) => entry,
                                 Err(err) => {
+                                    // The generator still expects this
+                                    // connection to be served, so count the
+                                    // drop: at the default log level the
+                                    // warning below is not printed.
+                                    metrics.connections_dropped.add(1);
                                     warn!("dropping accepted connection: {err}");
                                     break;
                                 }
                             };
+                            let token = entry.token();
                             poll.registry()
-                                .register(&mut flow.stream, token, Interest::READABLE)
+                                .register(&mut stream, token, Interest::READABLE)
                                 .map_err(poll_err(
                                     "register a flow with the poll registry",
                                     binding_addr,
                                 ))?;
+                            entry.insert(Flow {
+                                stream,
+                                token,
+                                state: ServerState::RecvRequest,
+                                xfer: request_size,
+                            });
                             metrics.connections_accepted.add(1);
                         }
                         Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -1205,7 +1204,7 @@ fn server_thread_main(
                 }
             } else {
                 let token = event.token();
-                let Some(fl) = flows.get_mut(token)? else {
+                let Some(fl) = flows.get_mut(token) else {
                     continue;
                 };
                 let action =

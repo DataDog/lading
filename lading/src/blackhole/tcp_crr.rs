@@ -12,6 +12,7 @@
 //! ## Metrics
 //!
 //! `connections_accepted`: Incoming connections accepted
+//! `connections_dropped`: Accepted connections closed without being served
 //! `requests_received`: Completed request reads
 //! `responses_sent`: Completed response writes
 //! `bytes_received`: Request bytes read
