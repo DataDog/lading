@@ -562,6 +562,7 @@ fn client_thread_main(
             Err(e) => {
                 trace!("connection to {addr} failed: {e}");
                 metrics.connections_failed.add(1);
+                metrics.flows_lost.add(1);
             }
         }
     }
@@ -659,11 +660,13 @@ fn apply_client_action(
                 Err(e) => {
                     trace!("reconnect to {addr} failed: {e}");
                     metrics.connections_failed.add(1);
+                    metrics.flows_lost.add(1);
                 }
             }
         }
         ClientAction::Remove => {
             metrics.connections_closed.add(1);
+            metrics.flows_lost.add(1);
             if let Some(mut flow) = flows.remove(token) {
                 registry
                     .deregister(&mut flow.stream)

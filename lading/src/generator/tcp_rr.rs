@@ -15,6 +15,8 @@
 //! `bytes_written`: Request bytes sent
 //! `bytes_read`: Response bytes received
 //! `connections_failed`: Failed connection attempts
+//! `flows_lost`: Flows permanently removed by a failed connect, a failed
+//! reconnect, or an I/O error. Live flows = flows - `flows_lost`
 
 use std::net::{AddrParseError, IpAddr, SocketAddr};
 use std::num::{NonZeroU16, NonZeroUsize};

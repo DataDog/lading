@@ -74,6 +74,7 @@ define_thread_metrics! {
     connections_accepted,
     connections_dropped,
     connections_closed,
+    flows_lost,
     requests_received,
     responses_sent,
     bytes_received,
