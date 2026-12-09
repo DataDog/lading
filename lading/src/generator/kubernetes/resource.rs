@@ -158,12 +158,14 @@ impl Resource {
                 } else {
                     &status.reason
                 };
-                return Err(kube::Error::Api(kube::core::ErrorResponse {
-                    status: "Failure".to_string(),
-                    message: format!("Failed to delete {kind} {name}: {message} ({reason})"),
-                    reason: reason.to_string(),
-                    code: status.code,
-                }));
+                return Err(kube::Error::Api(
+                    Status::failure(
+                        &format!("Failed to delete {kind} {name}: {message} ({reason})"),
+                        reason,
+                    )
+                    .with_code(status.code)
+                    .boxed(),
+                ));
             }
 
             debug!("Confirmed deletion of {kind} {name}");
