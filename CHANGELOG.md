@@ -12,8 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unmaintained `humantime` (RUSTSEC-2026-0542). ISO 8601 durations such as
   `"PT1S"` are now accepted. Day, week, month and year units such as `"1d"`
   are no longer accepted; write them in hours instead (e.g., `"24h"`).
+- **Breaking Change**: Upgraded the Kubernetes generator from `kube` 2.0 / `k8s-openapi` 0.26 (Kubernetes 1.34) to `kube` 4.2.1 / `k8s-openapi` 0.28 (Kubernetes 1.36). Public Rust callers inspecting `lading::generator::kubernetes::Error` now receive `kube` 4.x errors (`kube::Error::Api` wraps `Box<kube::core::Status>` instead of `kube::core::ErrorResponse`). The Kubernetes client also enables default server-error retries, parses kubeconfigs with `serde-saphyr`, and reports malformed client certificates or keys as errors instead of ignoring them; lading retains the previous 295-second default read timeout.
 
 ### Fixed
+- Updated `kube`/`kube-core` to 4.2.1, `arrow`/`parquet` to 60.2.0, `serde_json` to 1.0.157, `url` to 2.5.9, and `pin-project-lite` to 0.2.19 to resolve RUSTSEC-2026-0592, RUSTSEC-2026-0595, RUSTSEC-2026-0600, RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659, and replace yanked `pin-project-lite` 0.2.17.
 - `trace_agent` v0.4 spans now last at most ten seconds, as v1.0 spans do.
   Durations up to `i64::MAX` overflowed the span duration sums in the
   trace-agent's APM stats.
