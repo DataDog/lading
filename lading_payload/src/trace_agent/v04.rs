@@ -3,7 +3,11 @@
 //! This module generates payloads compatible with the `/v0.4/traces`
 //! endpoint. Implemented with reference to Agent version
 //! 8cc5eb3e024ee54283efad4614175a065642bd9c.
-use std::{collections::BTreeMap, io::Write, rc::Rc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Write,
+    rc::Rc,
+};
 
 use rand::{
     Rng, RngExt,
@@ -43,6 +47,9 @@ pub enum ConfigError {
     TooManyContexts,
     /// A tag or metric cardinality exceeds the maximum allowed value
     TooManyStrings,
+    /// A tag or metric cardinality exceeds the number of distinct strings
+    /// its length range allows
+    CardinalityExceedsLength,
     /// See [`weighted::Error`]
     Weights(weighted::Error),
 }
@@ -52,7 +59,16 @@ const MAX_TRACE_DEPTH: usize = 8;
 const MAX_CONTEXTS: u32 = 1_000_000;
 /// Upper bound on `tag_key_cardinality`, `tag_value_cardinality` and
 /// `metric_key_cardinality`, keeping precomputed string sets small.
+///
+/// Kept below `62^3`, so the string pool, which holds far more than `62^3`
+/// substrings of any length, does not limit the distinct strings available.
 const MAX_CARDINALITY: u32 = 100_000;
+/// Attempts per requested string when drawing a set of distinct strings.
+///
+/// Drawing near the configured length's capacity is a coupon collector
+/// problem. With this budget the chance of missing a string that exists is
+/// negligible, while the draw count stays bounded.
+const DRAWS_PER_DISTINCT_STRING: u64 = 64;
 
 /// Minimum valid start timestamp for trace-agent (Year 2000 in nanoseconds
 /// since `UNIX_EPOCH`).
@@ -217,16 +233,22 @@ impl Config {
         }
 
         let cardinalities = [
-            self.tag_key_cardinality,
-            self.tag_value_cardinality,
-            self.metric_key_cardinality,
+            (self.tag_key_cardinality, self.tag_key_length),
+            (self.tag_value_cardinality, self.tag_value_length),
+            (self.metric_key_cardinality, self.metric_key_length),
         ];
-        for cardinality in cardinalities.into_iter().flatten() {
+        for (cardinality, length) in cardinalities {
+            let Some(cardinality) = cardinality else {
+                continue;
+            };
             if cardinality == 0 {
                 return Err(ConfigError::ZeroValue);
             }
             if cardinality > MAX_CARDINALITY {
                 return Err(ConfigError::TooManyStrings);
+            }
+            if u64::from(cardinality) > distinct_strings(length) {
+                return Err(ConfigError::CardinalityExceedsLength);
             }
         }
 
@@ -569,7 +591,26 @@ impl V04 {
     }
 }
 
-/// Precompute `cardinality` strings with lengths drawn from `length`.
+/// Count the distinct alphanumeric strings with a length in `length`,
+/// saturating at `u64::MAX`.
+fn distinct_strings(length: ConfRange<u8>) -> u64 {
+    let alphabet = strings::ALPHANUM.len() as u64;
+    (length.start()..=length.end())
+        .map(|len| alphabet.saturating_pow(len.into()))
+        .fold(0, u64::saturating_add)
+}
+
+/// Precompute `cardinality` distinct strings with lengths drawn from
+/// `length`.
+///
+/// Strings are distinct by content, not by pool position: two handles to
+/// equal substrings would make the set smaller than configured and bias draws
+/// from it toward the repeated string.
+///
+/// # Errors
+///
+/// Returns `Error::StringGenerate` if the pool cannot supply a string, or if
+/// `cardinality` distinct strings are not found within the draw budget.
 fn string_set<R>(
     rng: &mut R,
     pool: &strings::RandomStringPool,
@@ -579,18 +620,27 @@ fn string_set<R>(
 where
     R: Rng + ?Sized,
 {
-    cardinality
-        .map(|cardinality| {
-            (0..cardinality)
-                .map(|_| {
-                    let length = length.sample(rng);
-                    pool.of_size_with_handle(rng, length.into())
-                        .map(|(_, handle)| handle)
-                        .ok_or(Error::StringGenerate)
-                })
-                .collect()
-        })
-        .transpose()
+    let Some(cardinality) = cardinality else {
+        return Ok(None);
+    };
+    let cardinality = cardinality as usize;
+    let mut handles = Vec::with_capacity(cardinality);
+    let mut seen = BTreeSet::new();
+    let mut budget = (cardinality as u64).saturating_mul(DRAWS_PER_DISTINCT_STRING);
+    while handles.len() < cardinality {
+        if budget == 0 {
+            return Err(Error::StringGenerate);
+        }
+        budget -= 1;
+        let length = length.sample(rng);
+        let (string, handle) = pool
+            .of_size_with_handle(rng, length.into())
+            .ok_or(Error::StringGenerate)?;
+        if seen.insert(string) {
+            handles.push(handle);
+        }
+    }
+    Ok(Some(handles))
 }
 
 impl<'a> Generator<'a> for V04 {
@@ -840,7 +890,7 @@ mod test {
     use serde::Serialize;
 
     use super::{ConfRange, Config, MAX_SPAN_DURATION_NANOS, SAMPLING_PRIORITY_KEY, V04};
-    use crate::Generator;
+    use crate::{Generator, common::strings::Pool};
 
     proptest! {
         #[test]
@@ -1050,6 +1100,51 @@ mod test {
             ..Default::default()
         };
         assert!(config.valid().is_err());
+    }
+
+    proptest! {
+        /// For all seeds s and key lengths l in 1..=2, and all c in
+        /// 1..=62^l: the tag key set built with cardinality c and constant
+        /// length l holds exactly c pairwise distinct strings.
+        ///
+        /// Cardinality counts distinct strings, even when c is near the
+        /// number of strings of length l.
+        #[test]
+        fn tag_key_set_is_distinct(seed: u64, length in 1u8..=2, pick: u32) {
+            let capacity = u32::try_from(super::distinct_strings(ConfRange::Constant(length)))
+                .unwrap_or(u32::MAX);
+            let cardinality = pick % capacity + 1;
+            let config = Config {
+                tag_key_length: ConfRange::Constant(length),
+                tag_key_cardinality: Some(cardinality),
+                ..Default::default()
+            };
+            prop_assert!(config.valid().is_ok());
+
+            let mut rng = SmallRng::seed_from_u64(seed);
+            let generator = V04::with_config(config, &mut rng)?;
+            let handles = generator.tag_keys.as_deref().unwrap_or_default();
+            let keys: HashSet<&str> = handles
+                .iter()
+                .filter_map(|handle| generator.str_pool.using_handle(*handle))
+                .collect();
+            prop_assert_eq!(handles.len(), cardinality as usize);
+            prop_assert_eq!(keys.len(), cardinality as usize);
+        }
+
+        /// For all lengths l in 0..=2 and c > sum(62^k for k in 0..=l):
+        /// a config with tag key length 0..=l and cardinality c is invalid.
+        #[test]
+        fn cardinality_above_length_capacity_is_invalid(max in 0u8..=2, excess in 1u32..1_000) {
+            let length = ConfRange::Inclusive { min: 0, max };
+            let capacity = u32::try_from(super::distinct_strings(length)).unwrap_or(u32::MAX);
+            let config = Config {
+                tag_key_length: length,
+                tag_key_cardinality: Some(capacity.saturating_add(excess)),
+                ..Default::default()
+            };
+            prop_assert!(config.valid().is_err());
+        }
     }
 
     // Test to enforce size limits on in-memory representations, making sure we
