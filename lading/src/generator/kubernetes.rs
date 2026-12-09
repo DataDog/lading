@@ -3,6 +3,11 @@
 //! This generator is meant to generate Kubernetes objects.
 
 use std::num::NonZeroU32;
+use std::time::Duration;
+
+// kube 4.x removed the previous 295s default read timeout, leaving
+// create/delete requests unbounded unless set explicitly.
+const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(295);
 
 fn default_concurrent_instances() -> NonZeroU32 {
     NonZeroU32::MIN
@@ -197,7 +202,11 @@ impl Kubernetes {
     pub async fn spin(mut self) -> Result<(), Error> {
         use state_machine::{Event, Operation, StateMachine};
 
-        let client = kube::Client::try_default().await?;
+        let mut kube_config = kube::Config::infer()
+            .await
+            .map_err(kube::Error::InferConfig)?;
+        kube_config.read_timeout.get_or_insert(DEFAULT_READ_TIMEOUT);
+        let client = kube::Client::try_from(kube_config)?;
         let mut machine = StateMachine::new(self.concurrent_instances.get());
 
         let mut event = Event::Started;
@@ -377,7 +386,10 @@ async fn create_resources(
 /// Check if a kube error represents a "not found" error (404). These errors
 /// are treated as success for idempotent operations.
 fn is_not_found_error(error: &kube::Error) -> bool {
-    matches!(error, kube::Error::Api(response) if response.is_not_found())
+    matches!(
+        error,
+        kube::Error::Api(response) if response.is_not_found() || response.code == 404
+    )
 }
 
 async fn delete_single_resource(
@@ -665,6 +677,29 @@ mod tests {
     async fn delete_missing_resource_succeeds() {
         let (client, mock) = ApiMock::new();
         tokio::spawn(async move { mock.run().await });
+
+        let mut pod = Pod::default();
+        pod.metadata.name = Some("missing-pod".to_string());
+        let resource = Resource::Pod(pod);
+
+        let result = delete_single_resource(client, &resource, 1, 0).await;
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn delete_missing_resource_plain_text_404_succeeds() {
+        let (mock_service, mut handle) = mock::pair::<Request<Body>, Response<Body>>();
+        let client = Client::new(mock_service, "default");
+
+        tokio::spawn(async move {
+            if let Some((_request, send)) = handle.next_request().await {
+                let response = Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .body(Body::from(b"404 page not found".to_vec()))
+                    .unwrap();
+                send.send_response(response);
+            }
+        });
 
         let mut pod = Pod::default();
         pod.metadata.name = Some("missing-pod".to_string());
