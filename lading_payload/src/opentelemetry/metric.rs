@@ -1907,6 +1907,83 @@ mod test {
         }
     }
 
+    fn assert_accumulating_sums_only_increase(
+        seed: u64,
+        contexts: Contexts,
+        budget: usize,
+    ) -> Result<(), TestCaseError> {
+        let config = Config {
+            contexts,
+            metric_weights: super::MetricWeights {
+                gauge: 0, // Only generate sum metrics
+                sum_delta: 50,
+                sum_cumulative: 50,
+                histogram_delta: 0,
+                histogram_cumulative: 0,
+                exp_histogram_delta: 0,
+                exp_histogram_cumulative: 0,
+                summary: 0,
+            },
+            ..Default::default()
+        };
+
+        let mut rng = SmallRng::seed_from_u64(seed);
+        let mut otel_metrics = OpentelemetryMetrics::new(config, budget, &mut rng)?;
+
+        let mut previous_values: BTreeMap<(u64, usize, usize, usize), number_data_point::Value> =
+            BTreeMap::new();
+
+        // Generate repeated samples with the constrained budget to exercise
+        // repeated selection of stored contexts while checking per-series
+        // monotonicity for cumulative monotonic sums.
+        for _ in 0..2 {
+            let mut call_budget = budget;
+            if let Ok(resource_metrics) = otel_metrics.generate(&mut rng, &mut call_budget) {
+                let id = context_id(&resource_metrics);
+                for (scope_idx, scope_metric) in resource_metrics.scope_metrics.iter().enumerate() {
+                    for (metric_idx, metric) in scope_metric.metrics.iter().enumerate() {
+                        if let Some(Data::Sum(sum)) = &metric.data
+                            && sum.is_monotonic
+                            && sum.aggregation_temporality
+                                == AggregationTemporality::Cumulative as i32
+                        {
+                            for (point_idx, point) in sum.data_points.iter().enumerate() {
+                                if let Some(current) = point.value {
+                                    let key = (id, scope_idx, metric_idx, point_idx);
+                                    if let Some(previous) = previous_values.insert(key, current) {
+                                        match (previous, current) {
+                                            (
+                                                number_data_point::Value::AsDouble(prev),
+                                                number_data_point::Value::AsDouble(curr),
+                                            ) => {
+                                                prop_assert!(
+                                                    curr >= prev,
+                                                    "Cumulative monotonic sum decreased for {key:?}: previous={prev}, current={curr}",
+                                                );
+                                            }
+                                            (
+                                                number_data_point::Value::AsInt(prev),
+                                                number_data_point::Value::AsInt(curr),
+                                            ) => {
+                                                prop_assert!(
+                                                    curr >= prev,
+                                                    "Cumulative monotonic sum decreased for {key:?}: previous={prev}, current={curr}",
+                                                );
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     // Invariant: forall cumulative monotonic sum series s, forall steps t1 < t2:
     //   value(s, t2) >= value(s, t1)
     //
@@ -1924,8 +2001,9 @@ mod test {
             attributes_per_metric in 0..10_u8,
             budget in SMALLEST_PROTOBUF..512_usize, // see note below about repetition
         ) {
-            let config = Config {
-                contexts: Contexts {
+            assert_accumulating_sums_only_increase(
+                seed,
+                Contexts {
                     total_contexts: ConfRange::Constant(total_contexts),
                     attributes_per_resource: ConfRange::Constant(attributes_per_resource),
                     scopes_per_resource: ConfRange::Constant(scopes_per_resource),
@@ -1933,73 +2011,30 @@ mod test {
                     metrics_per_scope: ConfRange::Constant(metrics_per_scope),
                     attributes_per_metric: ConfRange::Constant(attributes_per_metric),
                 },
-                metric_weights: super::MetricWeights {
-                    gauge: 0,   // Only generate sum metrics
-                    sum_delta: 50,
-                    sum_cumulative: 50,
-                    histogram_delta: 0,
-                    histogram_cumulative: 0,
-                    exp_histogram_delta: 0,
-                    exp_histogram_cumulative: 0,
-                    summary: 0,
-                },
-                ..Default::default()
-            };
-
-            let mut rng = SmallRng::seed_from_u64(seed);
-            let mut otel_metrics = OpentelemetryMetrics::new(config, budget, &mut rng)?;
-
-            let mut previous_values: BTreeMap<(u64, usize, usize, usize), number_data_point::Value> =
-                BTreeMap::new();
-
-            // Generate repeated samples with the constrained budget to exercise
-            // repeated selection of stored contexts while checking per-series
-            // monotonicity for cumulative monotonic sums.
-            for _ in 0..2 {
-                let mut call_budget = budget;
-                if let Ok(resource_metrics) = otel_metrics.generate(&mut rng, &mut call_budget) {
-                    let id = context_id(&resource_metrics);
-                    for (scope_idx, scope_metric) in resource_metrics.scope_metrics.iter().enumerate() {
-                        for (metric_idx, metric) in scope_metric.metrics.iter().enumerate() {
-                            if let Some(Data::Sum(sum)) = &metric.data
-                                && sum.is_monotonic
-                                && sum.aggregation_temporality
-                                    == AggregationTemporality::Cumulative as i32
-                            {
-                                for (point_idx, point) in sum.data_points.iter().enumerate() {
-                                    if let Some(current) = point.value {
-                                        let key = (id, scope_idx, metric_idx, point_idx);
-                                        if let Some(previous) = previous_values.insert(key, current) {
-                                            match (previous, current) {
-                                                (
-                                                    number_data_point::Value::AsDouble(prev),
-                                                    number_data_point::Value::AsDouble(curr),
-                                                ) => {
-                                                    prop_assert!(
-                                                        curr >= prev,
-                                                        "Cumulative monotonic sum decreased for {key:?}: previous={prev}, current={curr}",
-                                                    );
-                                                }
-                                                (
-                                                    number_data_point::Value::AsInt(prev),
-                                                    number_data_point::Value::AsInt(curr),
-                                                ) => {
-                                                    prop_assert!(
-                                                        curr >= prev,
-                                                        "Cumulative monotonic sum decreased for {key:?}: previous={prev}, current={curr}",
-                                                    );
-                                                }
-                                                _ => {}
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+                budget,
+            )?;
         }
+    }
+
+    // Invariant: forall cumulative monotonic sum series s, forall steps t1 < t2:
+    //   value(s, t2) >= value(s, t1)
+    //
+    // Deterministic replay of the minimized proptest witness for
+    // accumulating_sums_only_increase.
+    #[test]
+    fn accumulating_sums_only_increase_regression_witness() -> Result<(), TestCaseError> {
+        assert_accumulating_sums_only_increase(
+            1_516_838_935_101_815_214,
+            Contexts {
+                total_contexts: ConfRange::Constant(2),
+                attributes_per_resource: ConfRange::Constant(0),
+                scopes_per_resource: ConfRange::Constant(2),
+                attributes_per_scope: ConfRange::Constant(0),
+                metrics_per_scope: ConfRange::Constant(4),
+                attributes_per_metric: ConfRange::Constant(0),
+            },
+            321,
+        )
     }
 
     #[test]
