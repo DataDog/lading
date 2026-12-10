@@ -8,10 +8,11 @@ set -o pipefail
 #
 # Cargo's bench profile inherits [profile.release] (fat LTO, codegen-units = 1,
 # debug = 2, split-debuginfo = "unpacked", opt-level = 3). Compiling every
-# workspace target under those settings starves CI runners for memory and CPU
-# and causes SIGTERM (exit 143) terminations. Override those profile settings
-# only for this compile check so local cargo criterion / cargo bench runs keep
-# using Cargo.toml unmodified.
+# workspace target under those settings is heavy on CI runner memory, CPU, and
+# build time, which likely contributes to runner disconnects and SIGTERM (exit
+# 143) terminations. Override those profile settings here to keep this compile
+# check lightweight while leaving Cargo.toml unmodified for local
+# cargo criterion / cargo bench runs.
 
 echo "Checking benchmark compilation..."
 CARGO_PROFILE_BENCH_LTO=false \
