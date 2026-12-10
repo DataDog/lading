@@ -3,10 +3,22 @@ set -o errexit
 set -o nounset
 set -o pipefail
 
-# Check that all benchmarks compile without running them.
+# Check that all workspace [[bench]] targets compile without running them.
 # This catches API breakage in benchmark code that would otherwise go undetected.
+#
+# Cargo's bench profile inherits [profile.release] (fat LTO, codegen-units = 1,
+# debug = 2, split-debuginfo = "unpacked", opt-level = 3). Compiling every
+# workspace target under those settings starves CI runners for memory and CPU
+# and causes SIGTERM (exit 143) terminations. Override those profile settings
+# only for this compile check so local cargo criterion / cargo bench runs keep
+# using Cargo.toml unmodified.
 
 echo "Checking benchmark compilation..."
-cargo bench --no-run --all-targets
+CARGO_PROFILE_BENCH_LTO=false \
+CARGO_PROFILE_BENCH_CODEGEN_UNITS=16 \
+CARGO_PROFILE_BENCH_DEBUG=0 \
+CARGO_PROFILE_BENCH_SPLIT_DEBUGINFO=off \
+CARGO_PROFILE_BENCH_OPT_LEVEL=0 \
+    cargo bench --locked --no-run --workspace --bench '*'
 
 echo "Benchmark compilation check passed!"
