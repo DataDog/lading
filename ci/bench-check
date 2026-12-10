@@ -10,9 +10,12 @@ set -o pipefail
 # debug = 2, split-debuginfo = "unpacked", opt-level = 3). Compiling every
 # workspace target under those settings is heavy on CI runner memory, CPU, and
 # build time, which likely contributes to runner disconnects and SIGTERM (exit
-# 143) terminations. Override those profile settings here to keep this compile
-# check lightweight while leaving Cargo.toml unmodified for local
-# cargo criterion / cargo bench runs.
+# 143) terminations.
+#
+# These overrides are scoped to ci/bench-check rather than [profile.bench] in
+# Cargo.toml because real cargo criterion / cargo bench runs need
+# [profile.release] optimizations (and debug symbols for profiling) so
+# benchmark measurements reflect release performance.
 
 echo "Checking benchmark compilation..."
 CARGO_PROFILE_BENCH_LTO=false \
