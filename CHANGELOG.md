@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `trace_agent` v0.4 spans now last at most ten seconds, as v1.0 spans do.
   Durations up to `i64::MAX` overflowed the span duration sums in the
   trace-agent's APM stats.
+- Fixed `accumulating_sums_only_increase` in `lading_payload` to assert
+  monotonicity only on cumulative monotonic OpenTelemetry sums per metric
+  series (covering both `AsDouble` and `AsInt` data points) and persisted the
+  proptest regression witness.
 
 ### Removed
 
