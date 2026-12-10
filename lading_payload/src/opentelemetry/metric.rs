@@ -1000,8 +1000,9 @@ mod test {
     use crate::{Serialize, SizedGenerator, common::config::ConfRange};
     use opentelemetry_proto::tonic::common::v1::any_value;
     use opentelemetry_proto::tonic::metrics::v1::{
-        ExponentialHistogramDataPoint, HistogramDataPoint, Metric, NumberDataPoint, ScopeMetrics,
-        exponential_histogram_data_point, metric::Data, number_data_point,
+        AggregationTemporality, ExponentialHistogramDataPoint, HistogramDataPoint, Metric,
+        NumberDataPoint, ScopeMetrics, exponential_histogram_data_point, metric::Data,
+        number_data_point,
     };
     use opentelemetry_proto::tonic::{
         collector::metrics::v1::ExportMetricsServiceRequest, metrics::v1::Gauge,
@@ -1011,7 +1012,7 @@ mod test {
     use rand::{SeedableRng, rngs::SmallRng};
     use rustc_hash::FxHashMap;
     use std::{
-        collections::HashSet,
+        collections::{BTreeMap, HashSet},
         hash::{DefaultHasher, Hash, Hasher},
     };
 
@@ -1906,7 +1907,11 @@ mod test {
         }
     }
 
-    // Property: accumulated sums are monotonic
+    // Invariant: forall cumulative monotonic sum series s, forall steps t1 < t2:
+    //   value(s, t2) >= value(s, t1)
+    //
+    // Delta monotonic sums report independent per-interval increments and are
+    // excluded from this accumulation check.
     proptest! {
         #[test]
         fn accumulating_sums_only_increase(
@@ -1944,50 +1949,52 @@ mod test {
             let mut rng = SmallRng::seed_from_u64(seed);
             let mut otel_metrics = OpentelemetryMetrics::new(config, budget, &mut rng)?;
 
-            let mut values: FxHashMap<u64, f64> = FxHashMap::default();
+            let mut previous_values: BTreeMap<(u64, usize, usize, usize), number_data_point::Value> =
+                BTreeMap::new();
 
-            // Generate the initial batch of values. It's entirely possible we
-            // will not run into the same context_ids again. Please run this
-            // test with a very high number of cases. We have arbitrarily
-            // constrained the budget relative to other tests in this module for
-            // try and force repetition of contexts.
-            let mut budget = budget;
-            {
-                if let Ok(resource_metrics) = otel_metrics.generate(&mut rng, &mut budget) {
+            // Generate repeated samples with the constrained budget to exercise
+            // repeated selection of stored contexts while checking per-series
+            // monotonicity for cumulative monotonic sums.
+            for _ in 0..2 {
+                let mut call_budget = budget;
+                if let Ok(resource_metrics) = otel_metrics.generate(&mut rng, &mut call_budget) {
                     let id = context_id(&resource_metrics);
-                    for scope_metric in &resource_metrics.scope_metrics {
-                        for metric in &scope_metric.metrics {
+                    for (scope_idx, scope_metric) in resource_metrics.scope_metrics.iter().enumerate() {
+                        for (metric_idx, metric) in scope_metric.metrics.iter().enumerate() {
                             if let Some(Data::Sum(sum)) = &metric.data
-                                && sum.is_monotonic {
-                                    for point in &sum.data_points {
-                                        if let Some(number_data_point::Value::AsDouble(v)) = point.value {
-                                            values.insert(id, v);
-                                        }
-                                    }
-                                }
-                        }
-                    }
-                }
-            }
-            {
-                if let Ok(resource_metrics) = otel_metrics.generate(&mut rng, &mut budget) {
-                    let id = context_id(&resource_metrics);
-                    for scope_metric in &resource_metrics.scope_metrics {
-                        for metric in &scope_metric.metrics {
-                            if let Some(Data::Sum(sum)) = &metric.data
-                                && sum.is_monotonic {
-                                    for point in &sum.data_points {
-                                        if let Some(number_data_point::Value::AsDouble(v)) = point.value {
-                                            if let Some(&previous_value) = values.get(&id) {
-                                                prop_assert!(
-                                                    v >= previous_value,
-                                                    "Monotonic sum decreased for {id}: previous={previous_value}, current={v}",
-                                                );
+                                && sum.is_monotonic
+                                && sum.aggregation_temporality
+                                    == AggregationTemporality::Cumulative as i32
+                            {
+                                for (point_idx, point) in sum.data_points.iter().enumerate() {
+                                    if let Some(current) = point.value {
+                                        let key = (id, scope_idx, metric_idx, point_idx);
+                                        if let Some(previous) = previous_values.insert(key, current) {
+                                            match (previous, current) {
+                                                (
+                                                    number_data_point::Value::AsDouble(prev),
+                                                    number_data_point::Value::AsDouble(curr),
+                                                ) => {
+                                                    prop_assert!(
+                                                        curr >= prev,
+                                                        "Cumulative monotonic sum decreased for {key:?}: previous={prev}, current={curr}",
+                                                    );
+                                                }
+                                                (
+                                                    number_data_point::Value::AsInt(prev),
+                                                    number_data_point::Value::AsInt(curr),
+                                                ) => {
+                                                    prop_assert!(
+                                                        curr >= prev,
+                                                        "Cumulative monotonic sum decreased for {key:?}: previous={prev}, current={curr}",
+                                                    );
+                                                }
+                                                _ => {}
                                             }
-                                            values.insert(id, v);
                                         }
                                     }
                                 }
+                            }
                         }
                     }
                 }
