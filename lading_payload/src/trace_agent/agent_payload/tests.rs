@@ -7,12 +7,12 @@ use proptest::prelude::*;
 use prost::Message;
 use rand::{SeedableRng, rngs::StdRng};
 
-use super::{AgentPayload, Config, ConfigError, PRIORITY_NONE, wire};
+use super::{AgentPayload, Config, ConfigError, wire};
 use crate::{
     Serialize,
     block::Cache,
     common::config::ConfRange,
-    trace_agent::{self, v1, v04},
+    trace_agent::{self, PRIORITY_NONE, v1, v04},
 };
 
 fn config(spans: u8, hosts: u32, tracers: u32) -> Config {

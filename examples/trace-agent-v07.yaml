@@ -1,0 +1,63 @@
+# Tracer-to-agent v0.7 MessagePack TracerPayloads. Each payload comes from one
+# of `tracers` tracer identities. Spans take the v0.4 settings under `traces`,
+# then gain meta_struct entries, span links and span events.
+generator:
+  - id: "trace_agent_v07"
+    trace_agent:
+      seed: [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53,
+        59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127, 131]
+      target_uri: "http://127.0.0.1:8126"
+      bytes_per_second: "1 MiB"
+      maximum_block_size: "512 KiB"
+      maximum_prebuild_cache_size_bytes: "16 MiB"
+      parallel_connections: 4
+      variant:
+        v0.7:
+          tracers:
+            constant: 10
+          tags_per_payload:
+            constant: 2
+          tags_per_chunk:
+            inclusive:
+              min: 0
+              max: 2
+          dropped_trace_rate: 0.0
+          meta_struct_per_span:
+            inclusive:
+              min: 0
+              max: 1
+          span_links_per_span:
+            inclusive:
+              min: 0
+              max: 1
+          span_events_per_span:
+            inclusive:
+              min: 0
+              max: 2
+          attributes_per_link_and_event:
+            inclusive:
+              min: 0
+              max: 4
+          traces:
+            contexts:
+              constant: 1000
+            spans_per_trace:
+              inclusive:
+                min: 1
+                max: 20
+            tags_per_span:
+              inclusive:
+                min: 2
+                max: 10
+            metrics_per_span:
+              inclusive:
+                min: 0
+                max: 3
+            error_rate: 0.01
+            tag_key_cardinality: 50
+            tag_value_cardinality: 500
+            metric_key_cardinality: 20
+            priority_weights:
+              0: 1
+              1: 8
+              2: 1

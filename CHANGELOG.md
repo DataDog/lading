@@ -6,6 +6,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 ### Added
+- `trace_agent` generates the other tracer intake formats: `v0.1` (JSON
+  `[]Span` to `/v0.1/spans`), `v0.4_json` (JSON `[][]Span` to
+  `/v0.4/traces`), `v0.5` (dictionary-encoded MessagePack to `/v0.5/traces`),
+  and `v0.7` (a MessagePack `TracerPayload` to `/v0.7/traces`). `v0.1`,
+  `v0.4_json` and `v0.5` take the `v0.4` settings; `v0.7` nests them under
+  `traces`. `v0.7` adds tracer identities, chunk origin, tags and
+  `dropped_trace`, and span `meta_struct`, links and events.
+- `trace_agent` `v0.4` settings accept `tag_key_cardinality`,
+  `tag_value_cardinality` and `metric_key_cardinality`, which draw keys and
+  values from fixed sets so that they repeat across spans. Unset, payloads
+  are unchanged.
 
 ### Changed
 - `file_gen` `flush_every` durations are now parsed by `jiff` instead of the

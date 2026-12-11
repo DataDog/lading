@@ -17,7 +17,7 @@ use prost::Message;
 use rand::{Rng, RngExt};
 use serde::{Deserialize, Serialize};
 
-use super::v04;
+use super::{root_priority, text, unique_text, v04};
 use crate::{
     Error, Generator,
     common::{config::ConfRange, strings::RandomStringPool},
@@ -27,16 +27,12 @@ use crate::{
 mod tests;
 mod wire;
 
-/// The Agent's `PriorityNone` (`math.MinInt8`): the chunk carries no sampling decision.
-const PRIORITY_NONE: i32 = -128;
 /// Upper bound on `hosts` and `tracers`, keeping precomputed identities small.
 const MAX_IDENTITIES: u32 = 100_000;
 // Identity strings are windows into a random pool. Sizing it to several times the
 // identity bytes keeps windows distinct without building a large pool per generator.
 const MIN_STRING_POOL_SIZE: usize = 16 * 1024;
 const MAX_STRING_POOL_SIZE: usize = 1_000_000;
-// Redraws allowed when a drawn identity string is already in use.
-const MAX_UNIQUE_ATTEMPTS: usize = 64;
 
 // Identity string lengths. Receivers act on cardinality, not length, so these are fixed.
 const HOST_NAME_LENGTH: usize = 16;
@@ -207,32 +203,6 @@ impl AgentPayload {
     }
 }
 
-fn text<R: Rng + ?Sized>(
-    pool: &RandomStringPool,
-    rng: &mut R,
-    length: usize,
-) -> Result<String, Error> {
-    pool.of_size(rng, length)
-        .map(str::to_owned)
-        .ok_or(Error::StringGenerate)
-}
-
-/// Draw a string of `length` not already in `seen`, redrawing on collision.
-fn unique_text<R: Rng + ?Sized>(
-    pool: &RandomStringPool,
-    rng: &mut R,
-    length: usize,
-    seen: &mut BTreeSet<String>,
-) -> Result<String, Error> {
-    for _ in 0..MAX_UNIQUE_ATTEMPTS {
-        let candidate = text(pool, rng, length)?;
-        if seen.insert(candidate.clone()) {
-            return Ok(candidate);
-        }
-    }
-    Err(Error::StringGenerate)
-}
-
 // The containing message fields (AgentPayload.tracerPayloads = 5 and
 // TracerPayload.chunks = 6) have a one-byte key. Include each length prefix,
 // including changes in its width, without rescanning previously generated chunks.
@@ -301,18 +271,9 @@ impl crate::Serialize for AgentPayload {
 }
 
 impl From<v04::Trace<'_>> for wire::TraceChunk {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "priority metrics originate from i32 weights"
-    )]
     fn from(trace: v04::Trace<'_>) -> Self {
-        let priority = trace
-            .spans
-            .first()
-            .and_then(|span| span.metrics.get(v04::SAMPLING_PRIORITY_KEY))
-            .map_or(PRIORITY_NONE, |priority| *priority as i32);
         Self {
-            priority,
+            priority: root_priority(&trace.spans),
             spans: trace.spans.into_iter().map(wire::Span::from).collect(),
         }
     }
