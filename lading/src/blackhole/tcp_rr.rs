@@ -14,6 +14,7 @@
 //! `requests_received`: Completed request reads
 //! `responses_sent`: Completed response writes
 //! `bytes_received`: Request bytes read
+//! `total_bytes_received`: Request bytes read, aggregated across all blackhole types
 //! `bytes_written`: Response bytes sent
 
 use std::net::{IpAddr, SocketAddr};
@@ -133,6 +134,7 @@ impl TcpRr {
             response_size: self.config.response_size.get(),
             no_delay: self.config.no_delay,
             backlog: self.config.backlog,
+            churn: None,
         };
         rr::run_server(params, self.metric_labels, self.shutdown, "tcp_rr").await?;
         Ok(())

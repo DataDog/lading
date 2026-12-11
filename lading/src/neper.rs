@@ -9,6 +9,7 @@ pub(crate) mod bpf;
 #[cfg(not(target_os = "linux"))]
 #[path = "neper/bpf_stub.rs"]
 pub(crate) mod bpf;
+pub(crate) mod crr;
 pub(crate) mod flow;
 pub(crate) mod metrics;
 pub(crate) mod rr;
