@@ -2099,7 +2099,6 @@ dependencies = [
  "nix 0.30.1",
  "num-traits",
  "num_cpus",
- "once_cell",
  "opentelemetry-proto",
  "parquet",
  "procfs",

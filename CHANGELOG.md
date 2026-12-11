@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   monotonicity only on cumulative monotonic OpenTelemetry sums per metric
   series (covering both `AsDouble` and `AsInt` data points) and persisted the
   proptest regression witness.
+- Multiple `http` or `splunk_hec` generators can now run in one lading process.
+  Each generator owns its connection semaphore; previously the second
+  generator panicked at startup.
 
 ### Removed
 
