@@ -341,6 +341,14 @@ where
 }
 
 /// Serializes a byte slice as bytes, which `MessagePack` encodes as `bin`.
+///
+/// The agent reads `meta_struct` values with `msgp.ReadBytesBytes`, which
+/// requires `bin`. This is correct for `MessagePack` only: `serde_json`
+/// serializes bytes as an array of integers, while Go's `encoding/json` expects
+/// a base64 string for `map[string][]byte`. The JSON variants (`v0.1`,
+/// `v0.4_json`) rely on `meta_struct` staying empty, which
+/// `skip_serializing_if` then omits. Populating `meta_struct` on a JSON payload
+/// requires base64-encoding the values first.
 struct AsBytes<'a>(&'a [u8]);
 
 impl serde::Serialize for AsBytes<'_> {
