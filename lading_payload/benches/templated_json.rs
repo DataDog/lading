@@ -13,7 +13,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use lading_payload::{Serialize, TemplatedJson};
+use lading_payload::{Serialize, TemplatedJson, templated_json::KeyOrder};
 use rand::{SeedableRng, rngs::SmallRng};
 
 const MIB: usize = 1_048_576;
@@ -31,7 +31,9 @@ const TEMPLATE_FEATURES_PATH: &str = concat!(
 fn templated_json_setup(c: &mut Criterion) {
     let path = Path::new(TEMPLATE_FEATURES_PATH);
     c.bench_function("templated_json_setup", |b| {
-        b.iter(|| TemplatedJson::from_path(path).expect("failed to load template"));
+        b.iter(|| {
+            TemplatedJson::from_path(path, KeyOrder::default()).expect("failed to load template")
+        });
     });
 }
 
@@ -44,7 +46,8 @@ fn templated_json_throughput(c: &mut Criterion, path: &str, group_name: &str) {
             b.iter_batched(
                 || {
                     let rng = SmallRng::seed_from_u64(19_690_716);
-                    let tj = TemplatedJson::from_path(path).expect("failed to load template");
+                    let tj = TemplatedJson::from_path(path, KeyOrder::default())
+                        .expect("failed to load template");
                     (rng, tj, Vec::with_capacity(size))
                 },
                 |(rng, mut tj, mut writer)| {

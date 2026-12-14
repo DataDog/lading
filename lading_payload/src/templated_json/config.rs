@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -327,35 +327,47 @@ impl<'de> Deserialize<'de> for WeightedList {
     }
 }
 
+/// Fields of a `!object` node, in the order they appear in the template.
+///
+/// Key order is decided later by the resolver according to [`super::KeyOrder`],
+/// so the raw (unescaped) key is kept here for sorting.
 #[derive(Clone)]
-pub(super) struct ObjectField {
-    pub needs_comma: bool,
-    pub key: JsonString,
-    pub value: Generator,
-}
-
-#[derive(Clone)]
-pub(super) struct ObjectFields(pub Vec<ObjectField>);
+pub(super) struct ObjectFields(pub Vec<(String, Generator)>);
 
 impl<'de> Deserialize<'de> for ObjectFields {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        let fields = BTreeMap::<String, Generator>::deserialize(deserializer)?;
-        let mut encoded_fields = Vec::with_capacity(fields.len());
-        for (idx, (key, value)) in fields.into_iter().enumerate() {
-            let mut key_json = JsonString::with_capacity(key.len() + 2);
-            key_json
-                .push_str_as_json(&key)
-                .map_err(|e| <D::Error as serde::de::Error>::custom(e.to_string()))?;
-            encoded_fields.push(ObjectField {
-                needs_comma: idx != 0,
-                key: key_json,
-                value,
-            });
+        struct FieldsVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for FieldsVisitor {
+            type Value = ObjectFields;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a mapping of object keys to generators")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut fields: Vec<(String, Generator)> =
+                    Vec::with_capacity(map.size_hint().unwrap_or(0));
+                let mut seen = FxHashSet::default();
+                while let Some((key, value)) = map.next_entry::<String, Generator>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(<A::Error as serde::de::Error>::custom(format!(
+                            "!object has duplicate key \"{key}\""
+                        )));
+                    }
+                    fields.push((key, value));
+                }
+                Ok(ObjectFields(fields))
+            }
         }
-        Ok(Self(encoded_fields))
+
+        deserializer.deserialize_map(FieldsVisitor)
     }
 }
 

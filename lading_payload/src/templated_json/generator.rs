@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::io::Write;
 use std::num::NonZeroI64;
 
-use rand::prelude::IndexedRandom;
+use rand::prelude::{IndexedRandom, SliceRandom};
 use rand::{Rng, RngExt};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -44,6 +44,7 @@ pub(super) enum Generator {
     Range(RangeSpec),
     Format(FormatSpec),
     Object(ObjectFields),
+    ShuffledObject(ShuffledObjectFields),
     With(WithSpec),
     /// Index into the context vec.
     Var(usize),
@@ -68,12 +69,24 @@ pub(super) struct WeightedList {
 }
 
 pub(super) struct ObjectField {
-    pub(super) needs_comma: bool,
     pub(super) key: JsonString,
     pub(super) value: Generator,
 }
 
+/// Object whose fields are emitted in a fixed order.
 pub(super) struct ObjectFields(pub(super) Vec<ObjectField>);
+
+/// Object whose fields are emitted in a fresh random order on every call.
+///
+/// The fields themselves are shuffled in place, so no per-call allocation or
+/// index indirection is needed.
+pub(super) struct ShuffledObjectFields(RefCell<Vec<ObjectField>>);
+
+impl ShuffledObjectFields {
+    pub(super) fn new(fields: Vec<ObjectField>) -> Self {
+        Self(RefCell::new(fields))
+    }
+}
 
 pub(super) struct FormatSegment {
     pub(super) literal_escaped: String,
@@ -231,7 +244,9 @@ impl Generator {
 
             Self::Format(f) => f.generate(rng, ctx, defs, out)?,
 
-            Self::Object(fields) => fields.generate(rng, ctx, defs, out)?,
+            Self::Object(fields) => write_object(&fields.0, rng, ctx, defs, out)?,
+
+            Self::ShuffledObject(fields) => fields.generate(rng, ctx, defs, out)?,
 
             Self::With(spec) => spec.generate(rng, ctx, defs, out)?,
 
@@ -278,8 +293,40 @@ impl WeightedList {
     }
 }
 
-impl ObjectFields {
-    /// Generate a JSON object from the pre-encoded fields into `out`.
+/// Write `fields` as a JSON object into `out`, in slice order.
+///
+/// # Errors
+///
+/// Returns an error if any field's value generator fails.
+fn write_object(
+    fields: &[ObjectField],
+    rng: &mut impl Rng,
+    ctx: &mut Context,
+    defs: &[Generator],
+    out: &mut JsonString,
+) -> Result<(), Error> {
+    out.push_char('{');
+    for (i, field) in fields.iter().enumerate() {
+        if i > 0 {
+            out.push_char(',');
+        }
+        out.push_raw_str(field.key.as_str());
+        out.push_char(':');
+        field.value.generate(rng, ctx, defs, out)?;
+    }
+    out.push_char('}');
+    Ok(())
+}
+
+impl ShuffledObjectFields {
+    /// Shuffle the fields, then write them as a JSON object into `out`.
+    ///
+    /// The previous call's order is a valid starting permutation, so the
+    /// fields are never reset between calls.
+    ///
+    /// The generator tree is acyclic, so this method is never called
+    /// re-entrantly on the same instance; the `RefCell` borrow therefore
+    /// never panics.
     ///
     /// # Errors
     ///
@@ -291,17 +338,9 @@ impl ObjectFields {
         defs: &[Generator],
         out: &mut JsonString,
     ) -> Result<(), Error> {
-        out.push_char('{');
-        for field in &self.0 {
-            if field.needs_comma {
-                out.push_char(',');
-            }
-            out.push_raw_str(field.key.as_str());
-            out.push_char(':');
-            field.value.generate(rng, ctx, defs, out)?;
-        }
-        out.push_char('}');
-        Ok(())
+        let mut fields = self.0.borrow_mut();
+        fields.shuffle(rng);
+        write_object(&fields, rng, ctx, defs, out)
     }
 }
 

@@ -10,6 +10,7 @@ generator:
         variant:
           templated_json:
             template_path: "examples/templates/templated_json_features.yaml"
+            key_order: sorted  # sorted | template | shuffled
         maximum_bytes_per_file: 100MiB
         maximum_prebuild_cache_size_bytes: 1GiB
 

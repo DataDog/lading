@@ -1,7 +1,7 @@
 use rustc_hash::FxHashMap;
 
 use super::config::{ArraySpec, ConcatSpec, FormatSpec, ObjectFields, WeightedList, WithSpec};
-use super::{TemplateConfig, config, generator};
+use super::{JsonString, KeyOrder, TemplateConfig, config, generator};
 use crate::Error;
 
 // ── Name table ────────────────────────────────────────────────────────────────
@@ -60,7 +60,8 @@ impl TemplateConfig {
     /// Walks the generator tree once, simultaneously:
     /// - detecting cyclic `!reference` chains (depth-first search grey/black marking),
     /// - verifying that every `!var` is bound by an enclosing `!with`,
-    /// - interning all definition and variable names as compact indices, and
+    /// - interning all definition and variable names as compact indices,
+    /// - fixing the emission order of `!object` keys per `key_order`, and
     /// - building the index-based generator tree used by the hot path.
     ///
     /// # Errors
@@ -69,8 +70,8 @@ impl TemplateConfig {
     /// - a `!reference` names an undefined definition,
     /// - a `!reference` chain contains a cycle,
     /// - a `!var` refers to a name not bound by any enclosing `!with`.
-    pub(super) fn resolve(self) -> Result<ResolvedConfig, Error> {
-        let mut r = Resolver::new(self.definitions);
+    pub(super) fn resolve(self, key_order: KeyOrder) -> Result<ResolvedConfig, Error> {
+        let mut r = Resolver::new(self.definitions, key_order);
 
         // Resolve every definition via depth-first search (detects cycles).
         let num_defs = r.raw_defs.len();
@@ -102,6 +103,7 @@ impl TemplateConfig {
 
 struct Resolver {
     table: NameTable,
+    key_order: KeyOrder,
     def_names: Vec<String>,
     raw_defs: Vec<Option<config::Generator>>,
     resolved_defs: Vec<Option<generator::Generator>>,
@@ -117,7 +119,7 @@ struct Resolver {
 
 impl Resolver {
     /// Build a resolver pre-loaded with the named definitions.
-    fn new(definitions: FxHashMap<String, config::Generator>) -> Self {
+    fn new(definitions: FxHashMap<String, config::Generator>, key_order: KeyOrder) -> Self {
         let num_defs = definitions.len();
         let mut table = NameTable::new();
         let mut def_names: Vec<String> = vec![String::new(); num_defs];
@@ -129,6 +131,7 @@ impl Resolver {
         }
         Self {
             table,
+            key_order,
             def_names,
             raw_defs,
             resolved_defs: (0..num_defs).map(|_| None).collect(),
@@ -264,26 +267,37 @@ impl FormatSpec {
 }
 
 impl ObjectFields {
-    /// Resolve each field's value generator into its indexed counterpart.
+    /// Encode each key, resolve each field's value generator and arrange the
+    /// fields according to the resolver's key order.
     ///
     /// # Errors
     ///
-    /// Returns an error if any field's value generator fails to resolve.
+    /// Returns an error if a key cannot be encoded or if any field's value
+    /// generator fails to resolve.
     fn resolve(self, resolver: &mut Resolver) -> Result<generator::Generator, Error> {
-        let fields = self
-            .0
+        let mut raw_fields = self.0;
+        if resolver.key_order == KeyOrder::Sorted {
+            raw_fields.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        }
+        let fields = raw_fields
             .into_iter()
-            .map(|field| {
+            .map(|(name, value)| {
+                let mut key = JsonString::with_capacity(name.len() + 2);
+                key.push_str_as_json(&name)?;
                 Ok(generator::ObjectField {
-                    needs_comma: field.needs_comma,
-                    key: field.key,
-                    value: field.value.resolve(resolver)?,
+                    key,
+                    value: value.resolve(resolver)?,
                 })
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        Ok(generator::Generator::Object(generator::ObjectFields(
-            fields,
-        )))
+        Ok(match resolver.key_order {
+            KeyOrder::Sorted | KeyOrder::Template => {
+                generator::Generator::Object(generator::ObjectFields(fields))
+            }
+            KeyOrder::Shuffled => {
+                generator::Generator::ShuffledObject(generator::ShuffledObjectFields::new(fields))
+            }
+        })
     }
 }
 
@@ -368,8 +382,8 @@ mod tests {
     use proptest::prelude::*;
     use rustc_hash::FxHashMap;
 
-    use super::super::TemplateConfig;
     use super::super::config;
+    use super::super::{KeyOrder, TemplateConfig};
     use crate::Error;
 
     const CONST_ROOT: &str = r#"!const "root""#;
@@ -390,7 +404,7 @@ mod tests {
             definitions: FxHashMap::default(),
             generator: parse_generator(yaml),
         };
-        config.resolve().map(|_| ())
+        config.resolve(KeyOrder::default()).map(|_| ())
     }
 
     fn resolve_template(defs_yaml: &[(&str, &str)], root_yaml: &str) -> Result<(), Error> {
@@ -398,7 +412,7 @@ mod tests {
             definitions: make_defs(defs_yaml),
             generator: parse_generator(root_yaml),
         };
-        config.resolve().map(|_| ())
+        config.resolve(KeyOrder::default()).map(|_| ())
     }
 
     // ── !var / !with ───────────────────────────────────────────────────────
@@ -534,7 +548,7 @@ mod tests {
                     .collect(),
                 generator: parse_generator(CONST_ROOT),
             };
-            prop_assert!(config.resolve().is_ok());
+            prop_assert!(config.resolve(KeyOrder::default()).is_ok());
         }
     }
 
