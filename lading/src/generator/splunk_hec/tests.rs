@@ -16,7 +16,7 @@ use hyper::{Response, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
 use lading_payload::{block::CacheMethod, splunk_hec::Encoding};
 use proptest::{prelude::*, test_runner::TestCaseError};
-use tokio::{net::TcpListener, runtime::Builder, time::timeout};
+use tokio::{net::TcpListener, runtime::Builder, sync::Semaphore, time::timeout};
 
 use super::{Config, General, SplunkHec};
 
@@ -175,4 +175,109 @@ proptest! {
         let second = (first - 1 + offset) % 4 + 1;
         run(independent_limits([first, second], seed))?;
     }
+
+    /// For all limits L in [1, 4] and all seeds s: when a Splunk HEC generator
+    /// with limit L has all L permits held open at its target and receives a
+    /// shutdown signal, it exits without dispatching any post-shutdown
+    /// requests, so max in-flight requests observed at the target equals L and
+    /// total requests observed equals L.
+    #[test]
+    fn shutdown_while_saturated_sends_no_extra_requests(
+        limit in 1..=4_u16,
+        seed: u8,
+    ) {
+        run(shutdown_saturated(limit, seed))?;
+    }
+}
+
+/// Server state for the saturated-shutdown test: the first `hold_count`
+/// requests are held open until `gate` is released, and any later requests are
+/// answered immediately.
+struct Gated {
+    observed: Observed,
+    held: AtomicUsize,
+    hold_count: usize,
+    gate: Semaphore,
+}
+
+async fn serve_gated(listener: TcpListener, gated: Arc<Gated>) -> Result<(), TestError> {
+    loop {
+        let (socket, _) = listener.accept().await?;
+        let gated = Arc::clone(&gated);
+        tokio::spawn(async move {
+            let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+                let gated = Arc::clone(&gated);
+                async move {
+                    let now = gated.observed.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    gated
+                        .observed
+                        .max_in_flight
+                        .fetch_max(now, Ordering::SeqCst);
+                    let request_index = gated.observed.requests.fetch_add(1, Ordering::SeqCst);
+                    let _ = request.into_body().collect().await;
+                    if request_index < gated.hold_count {
+                        gated.held.fetch_add(1, Ordering::SeqCst);
+                        if let Ok(permit) = gated.gate.acquire().await {
+                            permit.forget();
+                        }
+                        gated.held.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    gated.observed.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(
+                        br#"{"text":"Success","code":0}"#,
+                    ))))
+                }
+            });
+            let _ = http1::Builder::new()
+                .serve_connection(TokioIo::new(socket), service)
+                .await;
+        });
+    }
+}
+
+/// Hold all `limit` requests open at the target so the generator is saturated
+/// on its connection semaphore, then signal shutdown and assert no extra
+/// request is sent.
+async fn shutdown_saturated(limit: u16, seed: u8) -> Result<(), TestError> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let limit_usize = usize::from(limit);
+    let gated = Arc::new(Gated {
+        observed: Observed::default(),
+        held: AtomicUsize::new(0),
+        hold_count: limit_usize,
+        gate: Semaphore::new(0),
+    });
+    let server = tokio::spawn(serve_gated(listener, Arc::clone(&gated)));
+    let (watcher, broadcaster) = lading_signal::signal();
+    let generator = SplunkHec::new(
+        General {
+            id: Some("splunk-hec-saturated".to_string()),
+        },
+        config(addr, seed, limit)?,
+        watcher,
+    )?;
+    let handle = tokio::spawn(generator.spin());
+
+    wait_for(|| gated.held.load(Ordering::SeqCst) == limit_usize).await?;
+    // Allow the spin loop to advance past throttle and park on permit acquisition.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    broadcaster.signal();
+    timeout(Duration::from_secs(10), handle).await???;
+    // Allow any erroneously spawned post-shutdown task to reach the target.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    let max = gated.observed.max_in_flight.load(Ordering::SeqCst);
+    let requests = gated.observed.requests.load(Ordering::SeqCst);
+    gated.gate.add_permits(limit_usize);
+    server.abort();
+
+    if max != limit_usize {
+        return Err(format!("target saw {max} in flight, limit {limit}").into());
+    }
+    if requests != limit_usize {
+        return Err(format!("target saw {requests} requests, expected {limit}").into());
+    }
+    Ok(())
 }
