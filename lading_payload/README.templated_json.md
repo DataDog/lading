@@ -70,7 +70,8 @@ ones. It does not apply to objects written inside `!const` or `!choose`
 values, whose keys are always sorted. With `!concat`, each merged object is
 ordered on its own and the parts keep their sequence.
 
-Duplicate keys in an `!object` are rejected.
+If an `!object` repeats a key, the last value wins and the key keeps the
+position of its first occurrence.
 
 ## Template file format
 

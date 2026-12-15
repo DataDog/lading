@@ -398,10 +398,12 @@ fn shuffled_order_varies_across_records() {
     assert!(orders.len() > 1, "16 records over 8 keys shared one order");
 }
 
+// A repeated key keeps its first position and takes the last value.
 #[test]
-fn object_duplicate_key_is_rejected() {
-    let result = serde_yaml::from_str::<config::Generator>("!object\n  a: !const 1\n  a: !const 2");
-    assert!(result.is_err());
+fn object_duplicate_key_last_value_wins() {
+    let vgen = parse_generator("!object\n  b: !const 1\n  a: !const 2\n  b: !const 3");
+    let out = generate_raw(&vgen, 0, &FxHashMap::default(), KeyOrder::Template);
+    assert_eq!(out.as_str(), r#"{"b":3,"a":2}"#);
 }
 
 /// Parse the `key_order` of a `templated_json` payload config, nested the

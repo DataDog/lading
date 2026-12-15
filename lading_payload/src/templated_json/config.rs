@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -354,14 +354,16 @@ impl<'de> Deserialize<'de> for ObjectFields {
             {
                 let mut fields: Vec<(String, Generator)> =
                     Vec::with_capacity(map.size_hint().unwrap_or(0));
-                let mut seen = FxHashSet::default();
+                let mut positions: FxHashMap<String, usize> = FxHashMap::default();
                 while let Some((key, value)) = map.next_entry::<String, Generator>()? {
-                    if !seen.insert(key.clone()) {
-                        return Err(<A::Error as serde::de::Error>::custom(format!(
-                            "!object has duplicate key \"{key}\""
-                        )));
+                    // A repeated key keeps its first position and takes the
+                    // last value.
+                    if let Some(field) = positions.get(&key).and_then(|&i| fields.get_mut(i)) {
+                        field.1 = value;
+                    } else {
+                        positions.insert(key.clone(), fields.len());
+                        fields.push((key, value));
                     }
-                    fields.push((key, value));
                 }
                 Ok(ObjectFields(fields))
             }
