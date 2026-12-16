@@ -229,9 +229,20 @@ impl Http {
         tokio::pin!(shutdown_wait);
         loop {
             tokio::select! {
+                biased;
+                () = &mut shutdown_wait => break,
                 result = self.throttle.wait_for_block(&self.block_cache, &handle) => {
                     match result {
                         Ok(()) => {
+                            // Poll shutdown first so a permit released while
+                            // shutting down moves straight to draining
+                            // in-flight requests instead of spawning a new one.
+                            let permit = tokio::select! {
+                                biased;
+                                () = &mut shutdown_wait => break,
+                                permit = Arc::clone(&self.connection_semaphore).acquire_owned() => permit?,
+                            };
+
                             let block = self.block_cache.advance(&mut handle);
                             let bytes = block.bytes.clone();
                             let metadata = block.metadata;
@@ -255,7 +266,6 @@ impl Http {
                             let data_points = metadata.data_points;
 
                             let uri_clone = uri.clone();
-                            let permit = Arc::clone(&self.connection_semaphore).acquire_owned().await?;
                             tokio::spawn(async move {
                                 counter!("requests_sent", &labels).increment(1);
                                 match client.request(request).await {
@@ -292,15 +302,17 @@ impl Http {
                         }
                     }
                 },
-                () = &mut shutdown_wait => {
-                    info!("shutdown signal received");
-                    // Acquire all available connections, meaning that we have
-                    // no outstanding tasks in flight.
-                    let _semaphore = self.connection_semaphore.acquire_many(u32::from(self.concurrency.connection_count())).await?;
-                    return Ok(());
-                },
             }
         }
+
+        info!("shutdown signal received");
+        // Acquire all available connections, meaning that we have
+        // no outstanding tasks in flight.
+        let _semaphore = self
+            .connection_semaphore
+            .acquire_many(u32::from(self.concurrency.connection_count()))
+            .await?;
+        Ok(())
     }
 }
 

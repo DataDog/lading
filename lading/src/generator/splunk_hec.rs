@@ -293,9 +293,20 @@ impl SplunkHec {
                 .clone();
 
             tokio::select! {
+                biased;
+                () = &mut shutdown_wait => break,
                 result = self.throttle.wait_for_block(&self.block_cache, &handle) => {
                     match result {
                         Ok(()) => {
+                            // Poll shutdown first so a permit released by an
+                            // in-flight request aborting on shutdown cannot
+                            // unblock a post-shutdown request.
+                            let permit = tokio::select! {
+                                biased;
+                                () = &mut shutdown_wait => break,
+                                permit = Arc::clone(&self.connection_semaphore).acquire_owned() => permit?,
+                            };
+
                             let client = client.clone();
                             let labels = labels.clone();
                             let uri_clone = uri.clone();
@@ -317,7 +328,6 @@ impl SplunkHec {
                             // think we could also possibly have the send request return
                             // the AckID, meaning we could just keep the channel logic
                             // in this main loop here and avoid the AckService entirely.
-                            let permit = Arc::clone(&self.connection_semaphore).acquire_owned().await?;
                             tokio::spawn(send_hec_request(permit, block_length, labels, channel, client, request, request_shutdown.clone(), uri_clone));
                         }
                         Err(err) => {
@@ -326,18 +336,17 @@ impl SplunkHec {
                         }
                     }
                 }
-                () = &mut shutdown_wait => {
-                    info!("shutdown signal received");
-                    // When we shut down we may leave dangling, active
-                    // requests. This is acceptable. As we do not today
-                    // coordinate with the target it's possible that the target
-                    // will have been shut down and an in-flight request is
-                    // waiting for an ack from it, causing this to jam forever
-                    // if we attempt to acquire all semaphore permits.
-                    return Ok(());
-                },
             }
         }
+
+        info!("shutdown signal received");
+        // When we shut down we may leave dangling, active
+        // requests. This is acceptable. As we do not today
+        // coordinate with the target it's possible that the target
+        // will have been shut down and an in-flight request is
+        // waiting for an ack from it, causing this to jam forever
+        // if we attempt to acquire all semaphore permits.
+        Ok(())
     }
 }
 
@@ -357,11 +366,13 @@ where
     B::Data: Send,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    counter!("requests_sent", &labels).increment(1);
-    let work = client.request(request);
-
     tokio::select! {
-        tm = timeout(Duration::from_secs(1), work) => {
+        biased;
+        () = shutdown.recv() => {},
+        tm = async {
+            counter!("requests_sent", &labels).increment(1);
+            timeout(Duration::from_secs(1), client.request(request)).await
+        } => {
             match tm {
                 Ok(tm) => match tm {
                     Ok(response) => {
@@ -391,7 +402,6 @@ where
                 }
             }
         }
-        () = shutdown.recv() => {},
     }
     drop(permit);
     Ok(())

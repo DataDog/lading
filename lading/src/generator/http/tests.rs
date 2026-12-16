@@ -175,11 +175,12 @@ proptest! {
     }
 }
 
-/// Server state for the shutdown test: the first request is held open until
-/// `gate` is released, later requests are answered immediately.
+/// Server state for shutdown tests: the first `hold_count` requests are held
+/// open until `gate` is released, later requests are answered immediately.
 struct Gated {
-    requests: AtomicUsize,
+    observed: Observed,
     held: AtomicUsize,
+    hold_count: usize,
     gate: Semaphore,
 }
 
@@ -191,14 +192,20 @@ async fn serve_gated(listener: TcpListener, gated: Arc<Gated>) -> Result<(), Tes
             let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
                 let gated = Arc::clone(&gated);
                 async move {
+                    let now = gated.observed.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    gated
+                        .observed
+                        .max_in_flight
+                        .fetch_max(now, Ordering::SeqCst);
                     let _ = request.into_body().collect().await;
-                    if gated.requests.fetch_add(1, Ordering::SeqCst) == 0 {
-                        gated.held.store(1, Ordering::SeqCst);
+                    if gated.observed.requests.fetch_add(1, Ordering::SeqCst) < gated.hold_count {
+                        gated.held.fetch_add(1, Ordering::SeqCst);
                         if let Ok(permit) = gated.gate.acquire().await {
                             permit.forget();
                         }
-                        gated.held.store(0, Ordering::SeqCst);
+                        gated.held.fetch_sub(1, Ordering::SeqCst);
                     }
+                    gated.observed.in_flight.fetch_sub(1, Ordering::SeqCst);
                     Ok::<_, Infallible>(Response::new(Full::new(Bytes::new())))
                 }
             });
@@ -220,8 +227,9 @@ async fn shutdown_independent(limits: [u16; 2], seed: u8) -> Result<(), TestErro
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let gated = Arc::new(Gated {
-            requests: AtomicUsize::new(0),
+            observed: Observed::default(),
             held: AtomicUsize::new(0),
+            hold_count: 1,
             gate: Semaphore::new(0),
         });
         servers.push(tokio::spawn(serve_gated(listener, Arc::clone(&gated))));
@@ -264,8 +272,8 @@ async fn shutdown_independent(limits: [u16; 2], seed: u8) -> Result<(), TestErro
     if targets[1].held.load(Ordering::SeqCst) != 1 {
         return Err("second target released its request early".into());
     }
-    let sent_before = targets[1].requests.load(Ordering::SeqCst);
-    wait_for(|| targets[1].requests.load(Ordering::SeqCst) > sent_before).await?;
+    let sent_before = targets[1].observed.requests.load(Ordering::SeqCst);
+    wait_for(|| targets[1].observed.requests.load(Ordering::SeqCst) > sent_before).await?;
 
     second_shutdown.signal();
     targets[1].gate.add_permits(1);
@@ -296,4 +304,66 @@ proptest! {
     ) {
         run(shutdown_independent([first, second], seed))?;
     }
+
+    /// For all limits L in [1, 4] and all seeds s: when an HTTP generator with
+    /// limit L has all L permits held open at its target and receives a
+    /// shutdown signal, it waits for those L requests to complete and spawns
+    /// zero post-shutdown requests, so total requests observed equals L and max
+    /// in-flight requests equals L.
+    #[test]
+    fn shutdown_while_saturated_sends_no_extra_requests(
+        limit in 1..=4_u16,
+        seed: u8,
+    ) {
+        run(shutdown_saturated(limit, seed))?;
+    }
+}
+
+/// Hold all `limit` requests open at the target so the generator is saturated
+/// on its connection semaphore, then signal shutdown, release the held
+/// requests, and assert no post-shutdown request was spawned.
+async fn shutdown_saturated(limit: u16, seed: u8) -> Result<(), TestError> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let limit_usize = usize::from(limit);
+    let gated = Arc::new(Gated {
+        observed: Observed::default(),
+        held: AtomicUsize::new(0),
+        hold_count: limit_usize,
+        gate: Semaphore::new(0),
+    });
+    let server = tokio::spawn(serve_gated(listener, Arc::clone(&gated)));
+    let (watcher, broadcaster) = lading_signal::signal();
+    let generator = Http::new(
+        General {
+            id: Some("http-saturated".to_string()),
+        },
+        config(addr, seed, limit)?,
+        watcher,
+    )?;
+    let handle = tokio::spawn(generator.spin());
+
+    wait_for(|| gated.held.load(Ordering::SeqCst) == limit_usize).await?;
+    // Allow the spin loop to advance past throttle and park on permit acquisition.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    broadcaster.signal();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    if handle.is_finished() {
+        return Err("generator exited with requests still in flight".into());
+    }
+
+    gated.gate.add_permits(limit_usize);
+    timeout(Duration::from_secs(10), handle).await???;
+    server.abort();
+
+    let max = gated.observed.max_in_flight.load(Ordering::SeqCst);
+    let requests = gated.observed.requests.load(Ordering::SeqCst);
+    if max != limit_usize {
+        return Err(format!("target saw {max} in flight, limit {limit}").into());
+    }
+    if requests != limit_usize {
+        return Err(format!("target saw {requests} requests, expected {limit}").into());
+    }
+    Ok(())
 }
