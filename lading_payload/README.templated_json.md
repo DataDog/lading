@@ -47,6 +47,32 @@ generator:
 The same template file can be referenced from multiple generators or multiple
 lading config files without duplication.
 
+### Key order
+
+`key_order` sets the order in which `!object` keys are emitted:
+
+```yaml
+variant:
+  templated_json:
+    template_path: "/path/to/my-template.yaml"
+    key_order: template   # sorted (default) | template | shuffled
+```
+
+- `sorted` (default): keys sorted lexicographically.
+- `template`: keys in the order they are declared in the template.
+- `shuffled`: keys in a fresh random order for every generated object. The
+  order is drawn from the configured seed, so output stays reproducible. It
+  also consumes randomness, so the same seed yields different values than
+  with `sorted` or `template`.
+
+The setting applies to every `!object` in the template, including nested
+ones. It does not apply to objects written inside `!const` or `!choose`
+values, whose keys are always sorted. With `!concat`, each merged object is
+ordered on its own and the parts keep their sequence.
+
+If an `!object` repeats a key, the last value wins and the key keeps the
+position of its first occurrence.
+
 ## Template file format
 
 The YAML file has two top-level keys:

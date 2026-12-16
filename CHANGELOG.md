@@ -6,6 +6,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 ### Added
+- `templated_json` payload accepts a `key_order` setting (`sorted`, `template`
+  or `shuffled`) controlling the order of `!object` keys. Defaults to
+  `sorted`, the previous behavior.
 
 ### Changed
 - `file_gen` `flush_every` durations are now parsed by `jiff` instead of the
