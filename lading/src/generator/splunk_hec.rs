@@ -358,7 +358,7 @@ async fn send_hec_request<B>(
     channel: Channel,
     client: Client<HttpConnector, B>,
     request: Request<B>,
-    mut shutdown: lading_signal::Watcher,
+    shutdown: lading_signal::Watcher,
     uri: Uri,
 ) -> Result<(), Error>
 where
@@ -366,18 +366,13 @@ where
     B::Data: Send,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    if !matches!(shutdown.try_recv(), Ok(false)) {
-        drop(permit);
-        return Ok(());
-    }
-
-    counter!("requests_sent", &labels).increment(1);
-    let work = client.request(request);
-
     tokio::select! {
         biased;
         () = shutdown.recv() => {},
-        tm = timeout(Duration::from_secs(1), work) => {
+        tm = async {
+            counter!("requests_sent", &labels).increment(1);
+            timeout(Duration::from_secs(1), client.request(request)).await
+        } => {
             match tm {
                 Ok(tm) => match tm {
                     Ok(response) => {
