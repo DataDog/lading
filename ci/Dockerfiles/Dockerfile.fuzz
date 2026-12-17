@@ -8,6 +8,7 @@ RUN apt-get update && apt-get install -y \
 # Install vault directly from HashiCorp releases
 RUN VAULT_VERSION=1.15.4 && \
     curl -fsSL "https://releases.hashicorp.com/vault/${VAULT_VERSION}/vault_${VAULT_VERSION}_linux_amd64.zip" -o vault.zip && \
+    echo "f42f550713e87cceef2f29a4e2b754491697475e3d26c0c5616314e40edd8e1b  vault.zip" | sha256sum -c - && \
     unzip vault.zip && \
     mv vault /usr/local/bin/vault && \
     rm vault.zip && \

@@ -19,6 +19,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are unchanged.
 
 ### Changed
+- `file_gen` `flush_every` durations are now parsed by `jiff` instead of the
+  unmaintained `humantime` (RUSTSEC-2026-0542). ISO 8601 durations such as
+  `"PT1S"` are now accepted. Day, week, month and year units such as `"1d"`
+  are no longer accepted; write them in hours instead (e.g., `"24h"`).
+  Compound durations must list units from largest to smallest without
+  repeating a unit (for example, `"500ms 1s"` and `"1s 1s"` are rejected;
+  write `"1s 500ms"` or `"2s"` instead).
 - **Breaking Change**: Upgraded the Kubernetes generator from `kube` 2.0 / `k8s-openapi` 0.26 (Kubernetes 1.34) to `kube` 4.2.1 / `k8s-openapi` 0.28 (Kubernetes 1.36). Public Rust callers inspecting `lading::generator::kubernetes::Error` now receive `kube` 4.x errors (`kube::Error::Api` wraps `Box<kube::core::Status>` instead of `kube::core::ErrorResponse`). The Kubernetes client also enables default server-error retries, parses kubeconfigs with `serde-saphyr`, and reports malformed client certificates or keys as errors instead of ignoring them; lading retains the previous 295-second default read timeout.
 
 ### Fixed
@@ -26,6 +33,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `trace_agent` v0.4 spans now last at most ten seconds, as v1.0 spans do.
   Durations up to `i64::MAX` overflowed the span duration sums in the
   trace-agent's APM stats.
+- Fixed `accumulating_sums_only_increase` in `lading_payload` to assert
+  monotonicity only on cumulative monotonic OpenTelemetry sums per metric
+  series (covering both `AsDouble` and `AsInt` data points) and persisted the
+  proptest regression witness.
+- Multiple `http` or `splunk_hec` generators can now run in one lading process.
+  Each generator owns its connection semaphore; previously the second
+  generator panicked at startup.
+- `http` and `splunk_hec` generators no longer dispatch post-shutdown requests
+  when a shutting-down request releases its connection permit.
 
 ### Removed
 
