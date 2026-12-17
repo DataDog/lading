@@ -6,6 +6,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 ### Added
+- The `tcp_rr` and `tcp_crr` blackholes also emit `total_bytes_received`, the
+  unlabeled aggregate other blackholes already emit.
+- `tcp_crr` generator and blackhole, after neper's `tcp_crr`: each flow
+  connects, runs `requests_per_connection` request/response exchanges, closes
+  and reconnects, to load connection setup and teardown rather than the data
+  path. The blackhole sets the flow count, `requests_per_connection`, which
+  side closes first (`closer`) and whether that close sends RST
+  (`reset_on_close`), and sends them to the generator at startup. The generator
+  can cap new connections with `connections_per_second`. Failed connections are
+  counted by kind in `connection_errors`.
 
 ### Changed
 - `file_gen` `flush_every` durations are now parsed by `jiff` instead of the
