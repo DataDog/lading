@@ -1,0 +1,42 @@
+generator:
+  - id: "trace_agent_v05_tcp"
+    tcp:
+      seed: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5]
+      addr: "127.0.0.1:8126"
+      variant:
+        trace_agent:
+          v0.5:
+            contexts:
+              constant: 100
+            spans_per_trace:
+              constant: 5
+            tags_per_span:
+              constant: 3
+            metrics_per_span:
+              constant: 1
+            error_rate: 0.1
+            service_name_length:
+              constant: 10
+            operation_name_length:
+              constant: 15
+            resource_name_length:
+              constant: 20
+            span_type_length:
+              constant: 5
+            tag_key_length:
+              constant: 8
+            tag_value_length:
+              constant: 12
+            metric_key_length:
+              constant: 10
+            tag_key_cardinality: 20
+            tag_value_cardinality: 50
+            metric_key_cardinality: 10
+      bytes_per_second: "100 Mb"
+      maximum_block_size: "1 Mb"
+      maximum_prebuild_cache_size_bytes: "10 Mb"
+      parallel_connections: 1
+
+blackhole:
+  - http:
+      binding_addr: "127.0.0.1:9999"

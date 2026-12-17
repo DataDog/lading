@@ -3,7 +3,11 @@
 //! This module generates payloads compatible with the `/v0.4/traces`
 //! endpoint. Implemented with reference to Agent version
 //! 8cc5eb3e024ee54283efad4614175a065642bd9c.
-use std::{collections::BTreeMap, io::Write, rc::Rc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Write,
+    rc::Rc,
+};
 
 use rand::{
     Rng, RngExt,
@@ -41,6 +45,11 @@ pub enum ConfigError {
     InvalidErrorRate,
     /// Context count exceeds maximum allowed value
     TooManyContexts,
+    /// A tag or metric cardinality exceeds the maximum allowed value
+    TooManyStrings,
+    /// A tag or metric cardinality exceeds the number of distinct strings
+    /// its length range allows
+    CardinalityExceedsLength,
     /// See [`weighted::Error`]
     Weights(weighted::Error),
 }
@@ -48,6 +57,18 @@ pub enum ConfigError {
 const STRING_POOL_SIZE: usize = 1_000_000;
 const MAX_TRACE_DEPTH: usize = 8;
 const MAX_CONTEXTS: u32 = 1_000_000;
+/// Upper bound on `tag_key_cardinality`, `tag_value_cardinality` and
+/// `metric_key_cardinality`, keeping precomputed string sets small.
+///
+/// Kept below `62^3`, so the string pool, which holds far more than `62^3`
+/// substrings of any length, does not limit the distinct strings available.
+const MAX_CARDINALITY: u32 = 100_000;
+/// Attempts per requested string when drawing a set of distinct strings.
+///
+/// Drawing near the configured length's capacity is a coupon collector
+/// problem. With this budget the chance of missing a string that exists is
+/// negligible, while the draw count stays bounded.
+const DRAWS_PER_DISTINCT_STRING: u64 = 64;
 
 /// Minimum valid start timestamp for trace-agent (Year 2000 in nanoseconds
 /// since `UNIX_EPOCH`).
@@ -111,6 +132,20 @@ pub struct Config {
     ///   - 50% chance of getting priority 1
     ///   - 25% chance of getting priority 2
     pub priority_weights: Option<BTreeMap<i32, u32>>,
+    /// Number of distinct tag keys across all spans.
+    ///
+    /// Tracers set the same few tag keys on most spans, so encodings that
+    /// deduplicate strings, such as v0.5's dictionary, depend on how often
+    /// keys repeat. When set, tag keys are drawn from a fixed set of this many
+    /// strings. When `None`, every tag key is a fresh draw from the string
+    /// pool.
+    pub tag_key_cardinality: Option<u32>,
+    /// Number of distinct tag values across all spans. Behaves as
+    /// `tag_key_cardinality` does, for tag values.
+    pub tag_value_cardinality: Option<u32>,
+    /// Number of distinct metric keys across all spans. Behaves as
+    /// `tag_key_cardinality` does, for metric keys.
+    pub metric_key_cardinality: Option<u32>,
 }
 
 impl Default for Config {
@@ -134,6 +169,9 @@ impl Default for Config {
             tag_value_length: ConfRange::Inclusive { min: 0, max: 128 },
             metric_key_length: ConfRange::Inclusive { min: 0, max: 128 },
             priority_weights: None,
+            tag_key_cardinality: None,
+            tag_value_cardinality: None,
+            metric_key_cardinality: None,
         }
     }
 }
@@ -194,6 +232,26 @@ impl Config {
             let _ = WeightedIndex::new(weights.values()).map_err(ConfigError::Weights)?;
         }
 
+        let cardinalities = [
+            (self.tag_key_cardinality, self.tag_key_length),
+            (self.tag_value_cardinality, self.tag_value_length),
+            (self.metric_key_cardinality, self.metric_key_length),
+        ];
+        for (cardinality, length) in cardinalities {
+            let Some(cardinality) = cardinality else {
+                continue;
+            };
+            if cardinality == 0 {
+                return Err(ConfigError::ZeroValue);
+            }
+            if cardinality > MAX_CARDINALITY {
+                return Err(ConfigError::TooManyStrings);
+            }
+            if u64::from(cardinality) > distinct_strings(length) {
+                return Err(ConfigError::CardinalityExceedsLength);
+            }
+        }
+
         Ok(())
     }
 }
@@ -202,14 +260,15 @@ impl Config {
 /// encoding.
 ///
 /// This struct corresponds exactly to the Span message in
-/// pkg/proto/datadog/trace/span.proto (lines 101-147), less `spanLinks` and
-/// `spanEvents` which we may choose to support in the future. The protobuf uses
+/// `pkg/proto/datadog/trace/span.proto` (lines 101-147). The v0.4 generator
+/// leaves `meta_struct`, `span_links` and `span_events` empty. Formats that
+/// carry them, such as v0.7, fill them in. The protobuf uses
 /// `@gotags: msg:"field_name"` annotations to generate `MessagePack`
 /// serialization methods via github.com/tinylib/msgp.
 ///
 /// Our serde-based serialization produces the same `MessagePack` format that
 /// the datadog-agent expects when calling `pb.Traces.UnmarshalMsg()` in
-/// pkg/trace/api/api.go:897.
+/// `pkg/trace/api/api.go:897`.
 #[derive(Debug, serde::Serialize)]
 #[expect(
     clippy::struct_field_names,
@@ -251,8 +310,132 @@ pub struct Span<'a> {
     pub(super) kind: &'a str,
     /// `meta_struct` is a registry of structured "other" data used by, e.g.,
     /// `AppSec`.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    ///
+    /// The agent decodes each value as a `MessagePack` `bin`, so values are
+    /// serialized as bytes rather than as arrays of integers.
+    #[serde(
+        skip_serializing_if = "BTreeMap::is_empty",
+        serialize_with = "serialize_meta_struct"
+    )]
     pub(super) meta_struct: BTreeMap<&'a str, Vec<u8>>,
+    /// `span_links` are links from this span to spans of other traces.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) span_links: Vec<SpanLink<'a>>,
+    /// `span_events` are timestamped events that happened during this span.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) span_events: Vec<SpanEvent<'a>>,
+}
+
+fn serialize_meta_struct<S>(
+    meta_struct: &BTreeMap<&str, Vec<u8>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.collect_map(
+        meta_struct
+            .iter()
+            .map(|(key, value)| (key, AsBytes(value.as_slice()))),
+    )
+}
+
+/// Serializes a byte slice as bytes, which `MessagePack` encodes as `bin`.
+///
+/// The agent reads `meta_struct` values with `msgp.ReadBytesBytes`, which
+/// requires `bin`. This is correct for `MessagePack` only: `serde_json`
+/// serializes bytes as an array of integers, while Go's `encoding/json` expects
+/// a base64 string for `map[string][]byte`. The JSON variants (`v0.1`,
+/// `v0.4_json`) rely on `meta_struct` staying empty, which
+/// `skip_serializing_if` then omits. Populating `meta_struct` on a JSON payload
+/// requires base64-encoding the values first.
+struct AsBytes<'a>(&'a [u8]);
+
+impl serde::Serialize for AsBytes<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_bytes(self.0)
+    }
+}
+
+/// A link from a span to a span of another trace, matching `SpanLink` in
+/// `span.proto`.
+#[derive(Debug, serde::Serialize)]
+pub struct SpanLink<'a> {
+    /// Lower 64 bits of the linked trace's ID.
+    pub(super) trace_id: u64,
+    /// Upper 64 bits of the linked trace's ID, or zero.
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub(super) trace_id_high: u64,
+    /// ID of the linked span.
+    pub(super) span_id: u64,
+    /// String attributes of the link.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) attributes: BTreeMap<&'a str, &'a str>,
+    /// W3C tracestate of the linked span.
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub(super) tracestate: &'a str,
+    /// W3C trace flags. When non-zero, bit 31 is set, as `span.proto` requires.
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub(super) flags: u32,
+}
+
+/// A timestamped event that happened during a span, matching `SpanEvent` in
+/// `span.proto`.
+#[derive(Debug, serde::Serialize)]
+pub struct SpanEvent<'a> {
+    /// Nanoseconds between the Unix epoch and the event.
+    pub(super) time_unix_nano: u64,
+    /// Name of the event.
+    pub(super) name: &'a str,
+    /// Typed attributes of the event.
+    pub(super) attributes: BTreeMap<&'a str, AttributeValue<'a>>,
+}
+
+/// A typed span event attribute, matching `AttributeAnyValue` in `span.proto`.
+///
+/// Only the field that `type` selects is serialized; the agent leaves the
+/// others at their zero values.
+#[derive(Debug, Default, serde::Serialize)]
+pub struct AttributeValue<'a> {
+    /// `AttributeAnyValueType`: 0 string, 1 bool, 2 int, 3 double, 4 array.
+    #[serde(rename = "type")]
+    pub(super) kind: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) string_value: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) bool_value: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) int_value: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) double_value: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) array_value: Option<AttributeArray<'a>>,
+}
+
+/// An array span event attribute, matching `AttributeArray` in `span.proto`.
+#[derive(Debug, serde::Serialize)]
+pub struct AttributeArray<'a> {
+    /// The elements of the array. Each element is a scalar: `kind` is at most 3.
+    pub(super) values: Vec<AttributeValue<'a>>,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
 }
 
 /// Represents a single trace (array of spans with same `trace_id`)
@@ -283,6 +466,12 @@ pub struct V04 {
     /// Pre-generated templates indexed by context ID
     templates: Vec<TraceTemplate>,
     priority_weights: Option<(Vec<i32>, WeightedIndex<u32>)>,
+    /// Fixed tag key set, when `tag_key_cardinality` is set.
+    tag_keys: Option<Vec<strings::Handle>>,
+    /// Fixed tag value set, when `tag_value_cardinality` is set.
+    tag_values: Option<Vec<strings::Handle>>,
+    /// Fixed metric key set, when `metric_key_cardinality` is set.
+    metric_keys: Option<Vec<strings::Handle>>,
 }
 
 impl V04 {
@@ -337,13 +526,129 @@ impl V04 {
             .transpose()
             .map_err(Error::Weights)?;
 
+        let tag_keys = string_set(
+            rng,
+            &str_pool,
+            config.tag_key_cardinality,
+            config.tag_key_length,
+        )?;
+        let tag_values = string_set(
+            rng,
+            &str_pool,
+            config.tag_value_cardinality,
+            config.tag_value_length,
+        )?;
+        let metric_keys = string_set(
+            rng,
+            &str_pool,
+            config.metric_key_cardinality,
+            config.metric_key_length,
+        )?;
+
         Ok(Self {
             config,
             str_pool,
             templates,
             priority_weights,
+            tag_keys,
+            tag_values,
+            metric_keys,
         })
     }
+
+    /// Return the string pool that span strings are drawn from.
+    ///
+    /// Formats that extend v0.4 spans draw their extra strings from the same
+    /// pool, so they need not build a second large pool.
+    pub(super) fn string_pool(&self) -> &strings::RandomStringPool {
+        &self.str_pool
+    }
+
+    /// Draw a tag key and value, as the v0.4 generator does for `meta`.
+    ///
+    /// Formats that extend v0.4 spans use this for their own string maps, so
+    /// those follow the same length and cardinality configuration.
+    pub(super) fn tag<'a, R>(&'a self, rng: &mut R) -> (&'a str, &'a str)
+    where
+        R: Rng + ?Sized,
+    {
+        let key_len = self.config.tag_key_length.sample(rng);
+        let value_len = self.config.tag_value_length.sample(rng);
+        let key = self.draw(rng, self.tag_keys.as_deref(), key_len);
+        let value = self.draw(rng, self.tag_values.as_deref(), value_len);
+        (key, value)
+    }
+
+    /// Draw a tag key, tag value or metric key of `length` bytes.
+    ///
+    /// Without a fixed `set`, draw a fresh string from the pool. With one,
+    /// pick a member of the set and ignore `length`, which the caller samples
+    /// in both cases so that the order of random draws does not depend on the
+    /// configuration.
+    fn draw<'a, R>(&'a self, rng: &mut R, set: Option<&[strings::Handle]>, length: u8) -> &'a str
+    where
+        R: Rng + ?Sized,
+    {
+        match set {
+            None => self.str_pool.of_size(rng, length.into()).unwrap_or(""),
+            Some(set) => set
+                .choose(rng)
+                .and_then(|handle| self.str_pool.using_handle(*handle))
+                .unwrap_or(""),
+        }
+    }
+}
+
+/// Count the distinct alphanumeric strings with a length in `length`,
+/// saturating at `u64::MAX`.
+fn distinct_strings(length: ConfRange<u8>) -> u64 {
+    let alphabet = strings::ALPHANUM.len() as u64;
+    (length.start()..=length.end())
+        .map(|len| alphabet.saturating_pow(len.into()))
+        .fold(0, u64::saturating_add)
+}
+
+/// Precompute `cardinality` distinct strings with lengths drawn from
+/// `length`.
+///
+/// Strings are distinct by content, not by pool position: two handles to
+/// equal substrings would make the set smaller than configured and bias draws
+/// from it toward the repeated string.
+///
+/// # Errors
+///
+/// Returns `Error::StringGenerate` if the pool cannot supply a string, or if
+/// `cardinality` distinct strings are not found within the draw budget.
+fn string_set<R>(
+    rng: &mut R,
+    pool: &strings::RandomStringPool,
+    cardinality: Option<u32>,
+    length: ConfRange<u8>,
+) -> Result<Option<Vec<strings::Handle>>, Error>
+where
+    R: Rng + ?Sized,
+{
+    let Some(cardinality) = cardinality else {
+        return Ok(None);
+    };
+    let cardinality = cardinality as usize;
+    let mut handles = Vec::with_capacity(cardinality);
+    let mut seen = BTreeSet::new();
+    let mut budget = (cardinality as u64).saturating_mul(DRAWS_PER_DISTINCT_STRING);
+    while handles.len() < cardinality {
+        if budget == 0 {
+            return Err(Error::StringGenerate);
+        }
+        budget -= 1;
+        let length = length.sample(rng);
+        let (string, handle) = pool
+            .of_size_with_handle(rng, length.into())
+            .ok_or(Error::StringGenerate)?;
+        if seen.insert(string) {
+            handles.push(handle);
+        }
+    }
+    Ok(Some(handles))
 }
 
 impl<'a> Generator<'a> for V04 {
@@ -486,12 +791,7 @@ impl V04 {
         let tag_count = self.config.tags_per_span.sample(rng);
         let mut meta = BTreeMap::default();
         for _ in 0..tag_count {
-            let key_len = self.config.tag_key_length.sample(rng);
-            let value_len = self.config.tag_value_length.sample(rng);
-
-            let key = self.str_pool.of_size(rng, key_len.into()).unwrap_or("");
-            let value = self.str_pool.of_size(rng, value_len.into()).unwrap_or("");
-
+            let (key, value) = self.tag(rng);
             meta.insert(key, value);
         }
 
@@ -499,7 +799,7 @@ impl V04 {
         let mut metrics = BTreeMap::default();
         for _ in 0..metric_count {
             let key_len = self.config.metric_key_length.sample(rng);
-            let key = self.str_pool.of_size(rng, key_len.into()).unwrap_or("");
+            let key = self.draw(rng, self.metric_keys.as_deref(), key_len);
             metrics.insert(key, rng.random::<f64>());
         }
         if parent_id == 0
@@ -526,6 +826,8 @@ impl V04 {
             metrics,
             kind: span_type,
             meta_struct: BTreeMap::default(),
+            span_links: Vec::new(),
+            span_events: Vec::new(),
         }
     }
 }
@@ -596,7 +898,7 @@ mod test {
     use serde::Serialize;
 
     use super::{ConfRange, Config, MAX_SPAN_DURATION_NANOS, SAMPLING_PRIORITY_KEY, V04};
-    use crate::Generator;
+    use crate::{Generator, common::strings::Pool};
 
     proptest! {
         #[test]
@@ -806,6 +1108,51 @@ mod test {
             ..Default::default()
         };
         assert!(config.valid().is_err());
+    }
+
+    proptest! {
+        /// For all seeds s and key lengths l in 1..=2, and all c in
+        /// 1..=62^l: the tag key set built with cardinality c and constant
+        /// length l holds exactly c pairwise distinct strings.
+        ///
+        /// Cardinality counts distinct strings, even when c is near the
+        /// number of strings of length l.
+        #[test]
+        fn tag_key_set_is_distinct(seed: u64, length in 1u8..=2, pick: u32) {
+            let capacity = u32::try_from(super::distinct_strings(ConfRange::Constant(length)))
+                .unwrap_or(u32::MAX);
+            let cardinality = pick % capacity + 1;
+            let config = Config {
+                tag_key_length: ConfRange::Constant(length),
+                tag_key_cardinality: Some(cardinality),
+                ..Default::default()
+            };
+            prop_assert!(config.valid().is_ok());
+
+            let mut rng = SmallRng::seed_from_u64(seed);
+            let generator = V04::with_config(config, &mut rng)?;
+            let handles = generator.tag_keys.as_deref().unwrap_or_default();
+            let keys: HashSet<&str> = handles
+                .iter()
+                .filter_map(|handle| generator.str_pool.using_handle(*handle))
+                .collect();
+            prop_assert_eq!(handles.len(), cardinality as usize);
+            prop_assert_eq!(keys.len(), cardinality as usize);
+        }
+
+        /// For all lengths l in 0..=2 and c > sum(62^k for k in 0..=l):
+        /// a config with tag key length 0..=l and cardinality c is invalid.
+        #[test]
+        fn cardinality_above_length_capacity_is_invalid(max in 0u8..=2, excess in 1u32..1_000) {
+            let length = ConfRange::Inclusive { min: 0, max };
+            let capacity = u32::try_from(super::distinct_strings(length)).unwrap_or(u32::MAX);
+            let config = Config {
+                tag_key_length: length,
+                tag_key_cardinality: Some(capacity.saturating_add(excess)),
+                ..Default::default()
+            };
+            prop_assert!(config.valid().is_err());
+        }
     }
 
     // Test to enforce size limits on in-memory representations, making sure we
