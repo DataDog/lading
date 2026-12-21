@@ -54,6 +54,7 @@ where
 fn str_kv(key: &str, value: &str) -> KeyValue {
     KeyValue {
         key: key.into(),
+        key_strindex: 0,
         value: Some(AnyValue {
             value: Some(Value::StringValue(value.to_string())),
         }),
@@ -1290,6 +1291,7 @@ fn evaluate_attribute<R: Rng + ?Sized>(
 
     KeyValue {
         key: attr.key.clone(),
+        key_strindex: 0,
         value: Some(AnyValue { value: Some(value) }),
     }
 }

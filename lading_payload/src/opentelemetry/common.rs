@@ -127,6 +127,7 @@ impl<'a> SizedGenerator<'a> for TagGenerator {
 
             let kv = KeyValue {
                 key: String::from(key),
+                key_strindex: 0,
                 value: Some(AnyValue {
                     value: Some(any_value::Value::StringValue(String::from(val))),
                 }),
@@ -163,6 +164,7 @@ mod test {
     fn smallest_kv_protobuf() {
         let kv = KeyValue {
             key: String::from("k"),
+            key_strindex: 0,
             value: Some(AnyValue {
                 value: Some(any_value::Value::StringValue(String::from("v"))),
             }),

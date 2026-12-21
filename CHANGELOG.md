@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `sorted`, the previous behavior.
 
 ### Changed
+- Upgraded `opentelemetry-proto` from 0.31 to 0.33, which moves
+  `opentelemetry_sdk` past the unbounded W3C Baggage parsing advisory
+  (GHSA-w9wp-h8wv-79jx / CVE-2026-48504). Generated OpenTelemetry payloads
+  are unchanged.
 - `file_gen` `flush_every` durations are now parsed by `jiff` instead of the
   unmaintained `humantime` (RUSTSEC-2026-0542). ISO 8601 durations such as
   `"PT1S"` are now accepted. Day, week, month and year units such as `"1d"`
