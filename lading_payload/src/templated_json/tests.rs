@@ -1,10 +1,13 @@
+use std::{collections::BTreeSet, fmt::Write};
+
 use proptest::prelude::*;
 use rand::{SeedableRng, rngs::SmallRng};
 use rustc_hash::FxHashMap;
+use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde_json::{Value, json};
 use time::format_description::well_known::Rfc3339;
 
-use super::{TemplateConfig, TemplatedJson, config, json_string::JsonString};
+use super::{KeyOrder, TemplateConfig, TemplatedJson, config, json_string::JsonString};
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -21,11 +24,26 @@ fn run_with_defs(
     seed: u64,
     defs: &FxHashMap<String, config::Generator>,
 ) -> Value {
+    let result = generate_raw(vgen, seed, defs, KeyOrder::default());
+    // Every generator must produce text that is valid JSON; callers that
+    // inspect the output further rely on this invariant holding universally.
+    serde_json::from_str(result.as_str())
+        .unwrap_or_else(|e| panic!("generator output is not valid JSON: {e}\noutput: {result:?}"))
+}
+
+/// Generate one value as raw JSON text, preserving key order (which `Value`
+/// does not).
+fn generate_raw(
+    vgen: &config::Generator,
+    seed: u64,
+    defs: &FxHashMap<String, config::Generator>,
+    key_order: KeyOrder,
+) -> JsonString {
     let config = TemplateConfig {
         definitions: defs.clone(),
         generator: vgen.clone(),
     };
-    let resolved = config.resolve().expect("resolution failed");
+    let resolved = config.resolve(key_order).expect("resolution failed");
     let mut rng = SmallRng::seed_from_u64(seed);
     let mut ctx = vec![None; resolved.num_vars];
     let mut result = JsonString::with_capacity(256);
@@ -33,16 +51,55 @@ fn run_with_defs(
         .generator
         .generate(&mut rng, &mut ctx, &resolved.definitions, &mut result)
         .expect("generation failed");
-    // Every generator must produce text that is valid JSON; callers that
-    // inspect the output further rely on this invariant holding universally.
-    serde_json::from_str(result.as_str())
-        .unwrap_or_else(|e| panic!("generator output is not valid JSON: {e}\noutput: {result:?}"))
+    result
+}
+
+/// Top-level keys of the JSON object `s`, in textual order.
+fn object_keys(s: &str) -> Vec<String> {
+    struct KeysVisitor;
+
+    impl<'de> Visitor<'de> for KeysVisitor {
+        type Value = Vec<String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut keys = Vec::new();
+            while let Some((key, _)) = map.next_entry::<String, IgnoredAny>()? {
+                keys.push(key);
+            }
+            Ok(keys)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_str(s);
+    serde::Deserializer::deserialize_map(&mut de, KeysVisitor)
+        .unwrap_or_else(|e| panic!("not a JSON object: {e}\noutput: {s:?}"))
+}
+
+/// Build an `!object` whose field `keys[i]` holds `!const i`.
+fn indexed_object(keys: &[String]) -> config::Generator {
+    let mut yaml = String::from("!object\n");
+    for (i, key) in keys.iter().enumerate() {
+        writeln!(yaml, "  \"{key}\": !const {i}").expect("writing to a String cannot fail");
+    }
+    parse_generator(&yaml)
+}
+
+/// Distinct object keys in arbitrary declaration order.
+fn declared_keys() -> impl Strategy<Value = Vec<String>> {
+    prop::collection::btree_set("[a-z]{1,6}", 1..16)
+        .prop_map(|keys| keys.into_iter().collect::<Vec<_>>())
+        .prop_shuffle()
 }
 
 fn run_template(yaml: &str, seed: u64) -> Value {
     let config: TemplateConfig =
         serde_yaml::from_str(yaml).expect("failed to parse TemplateConfig");
-    let mut tj = TemplatedJson::from_config(config).expect("from_config failed");
+    let mut tj =
+        TemplatedJson::from_config(config, KeyOrder::default()).expect("from_config failed");
     let mut rng = SmallRng::seed_from_u64(seed);
     tj.generate_line(&mut rng).expect("generation failed");
     let result = tj.line_buf;
@@ -273,6 +330,116 @@ proptest! {
     }
 }
 
+// ── key order ──────────────────────────────────────────────────────────────
+
+proptest! {
+    // For all declared key sequences K: keys(output, Template) = K.
+    #[test]
+    fn template_order_matches_declaration(keys in declared_keys(), seed in any::<u64>()) {
+        let vgen = indexed_object(&keys);
+        let out = generate_raw(&vgen, seed, &FxHashMap::default(), KeyOrder::Template);
+        prop_assert_eq!(object_keys(out.as_str()), keys);
+    }
+
+    // For all declared key sequences K: keys(output, Sorted) = sort(K).
+    #[test]
+    fn sorted_order_is_lexicographic(keys in declared_keys(), seed in any::<u64>()) {
+        let vgen = indexed_object(&keys);
+        let out = generate_raw(&vgen, seed, &FxHashMap::default(), KeyOrder::Sorted);
+        let mut expected = keys;
+        expected.sort();
+        prop_assert_eq!(object_keys(out.as_str()), expected);
+    }
+
+    // For all declared key sequences K: keys(output, Shuffled) is a
+    // permutation of K, and every key keeps its own value.
+    #[test]
+    fn shuffled_order_is_permutation(keys in declared_keys(), seed in any::<u64>()) {
+        let vgen = indexed_object(&keys);
+        let out = generate_raw(&vgen, seed, &FxHashMap::default(), KeyOrder::Shuffled);
+        let mut emitted = object_keys(out.as_str());
+        emitted.sort();
+        let mut expected = keys.clone();
+        expected.sort();
+        prop_assert_eq!(emitted, expected);
+        let obj: Value = serde_json::from_str(out.as_str()).expect("invalid JSON");
+        for (i, key) in keys.iter().enumerate() {
+            prop_assert_eq!(obj[key.as_str()].as_u64(), Some(i as u64));
+        }
+    }
+
+    // For all seeds s: output(s, Shuffled) = output(s, Shuffled).
+    #[test]
+    fn shuffled_order_is_deterministic(keys in declared_keys(), seed in any::<u64>()) {
+        let vgen = indexed_object(&keys);
+        let defs = FxHashMap::default();
+        let first = generate_raw(&vgen, seed, &defs, KeyOrder::Shuffled);
+        let second = generate_raw(&vgen, seed, &defs, KeyOrder::Shuffled);
+        prop_assert_eq!(first.as_str(), second.as_str());
+    }
+}
+
+// Shuffled order is drawn per record, not once per template.
+#[test]
+fn shuffled_order_varies_across_records() {
+    let keys: Vec<String> = (0..8).map(|i| format!("k{i}")).collect();
+    let config = TemplateConfig {
+        definitions: FxHashMap::default(),
+        generator: indexed_object(&keys),
+    };
+    let mut tj =
+        TemplatedJson::from_config(config, KeyOrder::Shuffled).expect("from_config failed");
+    let mut rng = SmallRng::seed_from_u64(0);
+    let mut orders = BTreeSet::new();
+    for _ in 0..16 {
+        tj.generate_line(&mut rng).expect("generation failed");
+        orders.insert(object_keys(tj.line_buf.as_str()));
+    }
+    assert!(orders.len() > 1, "16 records over 8 keys shared one order");
+}
+
+// A repeated key keeps its first position and takes the last value.
+#[test]
+fn object_duplicate_key_last_value_wins() {
+    let vgen = parse_generator("!object\n  b: !const 1\n  a: !const 2\n  b: !const 3");
+    let out = generate_raw(&vgen, 0, &FxHashMap::default(), KeyOrder::Template);
+    assert_eq!(out.as_str(), r#"{"b":3,"a":2}"#);
+}
+
+/// Parse the `key_order` of a `templated_json` payload config, nested the
+/// way it appears in a lading config.
+fn parse_payload_key_order(yaml: &str) -> KeyOrder {
+    #[derive(serde::Deserialize)]
+    struct Wrapper {
+        #[serde(with = "serde_yaml::with::singleton_map_recursive")]
+        variant: crate::Config,
+    }
+    let wrapper: Wrapper = serde_yaml::from_str(yaml).expect("parse failed");
+    let crate::Config::TemplatedJson { key_order, .. } = wrapper.variant else {
+        panic!("unexpected variant");
+    };
+    key_order
+}
+
+#[test]
+fn payload_config_key_order_defaults_to_sorted() {
+    let yaml = "variant:\n  templated_json:\n    template_path: t.yaml";
+    assert_eq!(parse_payload_key_order(yaml), KeyOrder::Sorted);
+}
+
+#[test]
+fn payload_config_key_order_is_parsed() {
+    for (raw, expected) in [
+        ("sorted", KeyOrder::Sorted),
+        ("template", KeyOrder::Template),
+        ("shuffled", KeyOrder::Shuffled),
+    ] {
+        let yaml =
+            format!("variant:\n  templated_json:\n    template_path: t.yaml\n    key_order: {raw}");
+        assert_eq!(parse_payload_key_order(&yaml), expected);
+    }
+}
+
 // ── !with / !var ───────────────────────────────────────────────────────────
 
 proptest! {
@@ -348,7 +515,7 @@ generator: !timestamp
 ";
         let config: TemplateConfig =
             serde_yaml::from_str(yaml).expect("parse failed");
-        let mut tj = TemplatedJson::from_config(config).expect("from_config failed");
+        let mut tj = TemplatedJson::from_config(config, KeyOrder::default()).expect("from_config failed");
         let mut rng = SmallRng::seed_from_u64(seed);
 
         tj.generate_line(&mut rng).expect("first generate failed");

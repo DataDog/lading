@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `tag_value_cardinality` and `metric_key_cardinality`, which draw keys and
   values from fixed sets so that they repeat across spans. Unset, payloads
   are unchanged.
+- `templated_json` payload accepts a `key_order` setting (`sorted`, `template`
+  or `shuffled`) controlling the order of `!object` keys. Defaults to
+  `sorted`, the previous behavior.
 
 ### Changed
 - `file_gen` `flush_every` durations are now parsed by `jiff` instead of the

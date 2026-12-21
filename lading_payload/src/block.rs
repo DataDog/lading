@@ -220,8 +220,11 @@ impl Cache {
         };
 
         let blocks = match payload {
-            crate::Config::TemplatedJson { template_path } => {
-                let mut serializer = TemplatedJson::from_path(template_path)?;
+            crate::Config::TemplatedJson {
+                template_path,
+                key_order,
+            } => {
+                let mut serializer = TemplatedJson::from_path(template_path, *key_order)?;
                 let span = span!(Level::INFO, "fixed", payload = "templated-json");
                 let _guard = span.enter();
                 construct_block_cache_inner(

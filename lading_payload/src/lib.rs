@@ -197,6 +197,9 @@ pub enum Config {
         /// Path to the external template file. The file is read once at
         /// startup and can be shared across multiple lading configs.
         template_path: PathBuf,
+        /// Order in which `!object` keys are emitted.
+        #[serde(default)]
+        key_order: templated_json::KeyOrder,
     },
 }
 

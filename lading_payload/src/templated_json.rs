@@ -10,6 +10,7 @@
 use std::{io::Write, path::Path};
 
 use rand::Rng;
+use serde::Deserialize;
 
 use crate::Error;
 
@@ -23,6 +24,23 @@ mod tests;
 use config::TemplateConfig;
 use generator::Generator;
 use json_string::JsonString;
+
+// ── Key order ─────────────────────────────────────────────────────────────────
+
+/// Order in which `!object` keys are emitted.
+#[derive(Debug, Default, Deserialize, serde::Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+pub enum KeyOrder {
+    /// Keys sorted lexicographically by their raw bytes.
+    #[default]
+    Sorted,
+    /// Keys in the order they are declared in the template.
+    Template,
+    /// Keys in a fresh random order for every generated object, drawn from
+    /// the seeded RNG so output stays reproducible.
+    Shuffled,
+}
 
 // ── TemplatedJson serializer ──────────────────────────────────────────────────
 
@@ -59,8 +77,8 @@ impl TemplatedJson {
     /// # Errors
     ///
     /// Returns an error if validation or name resolution fails.
-    fn from_config(config: TemplateConfig) -> Result<Self, Error> {
-        let resolved = config.resolve()?;
+    fn from_config(config: TemplateConfig, key_order: KeyOrder) -> Result<Self, Error> {
+        let resolved = config.resolve(key_order)?;
         Ok(Self {
             definitions: resolved.definitions,
             generator: resolved.generator,
@@ -69,16 +87,17 @@ impl TemplatedJson {
         })
     }
 
-    /// Load and parse a template file from `path`.
+    /// Load and parse a template file from `path`, emitting object keys in
+    /// `key_order`.
     ///
     /// # Errors
     ///
     /// Returns an error if the file cannot be read or if the YAML content
     /// cannot be deserialized into a valid template.
-    pub fn from_path(path: &Path) -> Result<Self, Error> {
+    pub fn from_path(path: &Path, key_order: KeyOrder) -> Result<Self, Error> {
         let text = std::fs::read_to_string(path)?;
         let config: TemplateConfig = serde_yaml::from_str(&text)?;
-        Self::from_config(config)
+        Self::from_config(config, key_order)
     }
 
     /// Generate a single JSON record into `self.line_buf`.
